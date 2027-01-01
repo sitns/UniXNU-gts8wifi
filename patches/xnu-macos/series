@@ -43,3 +43,5 @@ gts8-steer-thread.patch
 # mobileassetd's request for an AppleImage4 nonce goes round in userland_sysctl for ever (no crypto accelerator here: EAGAIN): once a second now.
 # img4pace=0: as before.
 gts8-img4-pace.patch
+# Two disjoint outside-memory banks (< 4 GiB low DRAM + 0x80B900000 mid-high DRAM) for ~6.3 GiB usable RAM.
+gts8-outside-two-segs.patch

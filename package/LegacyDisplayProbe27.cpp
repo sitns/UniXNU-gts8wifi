@@ -554,6 +554,7 @@ extern volatile uint32_t native_hid_touch_status __attribute__((weak_import));
 extern volatile uint32_t gts8_usb_stats[61];   // Gts8UsbHost.cpp (gts8-usb=1)
 void gts8_wifi_report(void) __attribute__((weak_import));   // Gts8WifiProbe.cpp (gts8-wifi=<n>)
 void gts8_idle_report(void) __attribute__((weak_import));   // XNU gts8-idle-poll.patch (osfmk/arm64/cpu.c)
+uint32_t gts8_cluster_busy_pct(uint64_t mask) __attribute__((weak_import));   // XNU gts8-idle-poll.patch
 void gts8_thread_report(void) __attribute__((weak_import));   // XNU gts8-cpu-report.patch (osfmk/kern/thread.c)
 extern uint64_t gts8_hot_tid[4] __attribute__((weak_import));      // XNU gts8-hot-sample.patch: the report's busy user threads
 extern char gts8_hot_name[4][33] __attribute__((weak_import));
@@ -975,8 +976,12 @@ void thermThread(void *, wait_result_t)
            bigMHz, x2MHz, tsensWanted ? "read once announced (tsens=1)" : "not read (tsens=1 to try)");
     // The A510 ceiling (cpucap=0: left where the boot loader put it).
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
-    unsigned tick = 0, coolTicks = 0, backTicks = 0, warmTicks = 0, thermBack = 1;
+    unsigned tick = 0, coolTicks = 0, backTicks = 0, warmTicks = 0, thermBack = 1, loadDvfs = 1;
     PE_parse_boot_argn("thermback", &thermBack, sizeof thermBack);
+    PE_parse_boot_argn("loaddvfs", &loadDvfs, sizeof loadDvfs);
+    unsigned d0IdleTicks = 0, d1IdleTicks = 0;
+    unsigned d0ThermCap = gDom[0].ceiling, d1ThermCap = 0;
+    bool d1CapInit = false;
     // bigfreq=1: on at 50 C for 10 s and at the lowest speed first, slower from 51 C, off at 52 C (the owner's limits, 2026-12-09; with 48 and 49 C they were at 633 MHz or off whenever there was work, v193), and the A510 at most littlecap= MHz while the big cores run: 1574 MHz needs
     // 812 mV, 1171 MHz 704 mV, and the A710 do the work for less heat.
     unsigned bigOnC = gBigFreqWanted ? 50 : 42, bigOffC = gBigFreqWanted ? 52 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
@@ -1061,17 +1066,27 @@ void thermThread(void *, wait_result_t)
         // back to level 1 (220 MHz) after 2 s without one, so an idle desktop stops warming the board that the big cores' limit watches.
         // Critical: 599 MHz at most.
         if (&native_gpu_dcvs && gGpuBusyLevel) {
-            static uint32_t lastTransfer, idleTicks, busyTicks, ticks;
+            static uint32_t lastTransfer, idleTicks, holdHighTicks, busyTicks, ticks;
             const uint32_t x = native_legacy_transfer_calls;
-            const bool active = x != lastTransfer;
+            const uint32_t frames = x - lastTransfer;
             lastTransfer = x;
-            idleTicks = active ? 0 : idleTicks + 1;
-            uint32_t want = idleTicks < 4 ? gGpuBusyLevel : 1;
+            if (frames >= 3) {
+                holdHighTicks = 3;   // >= 6 fps active animation/scrolling: hold full gpu-pin for 1.5 s
+                idleTicks = 0;
+            } else if (frames >= 1) {
+                if (holdHighTicks) --holdHighTicks;
+                idleTicks = 0;
+            } else {
+                if (holdHighTicks) --holdHighTicks;
+                ++idleTicks;
+            }
+            const uint32_t mid = gGpuBusyLevel > 6 ? 6u : gGpuBusyLevel;
+            uint32_t want = holdHighTicks ? gGpuBusyLevel : (idleTicks < 3 ? mid : 1u);
             if (state >= 2 && want > 8) want = 8;
             if (native_gpu_dcvs[1] != want) native_gpu_dcvs[1] = want;
             busyTicks += want > 1;
             if (++ticks == 120) {
-                printf("gts8-gpu: dynamic clock: busy level %u for %u of the last 60 s\n", gGpuBusyLevel, busyTicks / 2);
+                printf("gts8-gpu: dynamic clock: active (mid/high) for %u of the last 60 s (max level %u)\n", busyTicks / 2, gGpuBusyLevel);
                 ticks = busyTicks = 0;
             }
         }
@@ -1100,28 +1115,91 @@ void thermThread(void *, wait_result_t)
         const bool sharing = gBigCapped && gBigOn;
         // Also while they are parked: at 1574 MHz the A510 alone kept the board at 47 to 48.6 C, so the big cores never came back (v190a, 58 s in 6 minutes).
         const unsigned d0Limit = gBigCapped && littleRow < gDom[0].ceiling ? littleRow : gDom[0].ceiling;
-        if (gBigCapped && state < 2 && gDom[0].va && capMHz && gDom[0].voted > int(d0Limit)) epssVote(0, d0Limit, "big cores share the load");
-        if (sharing && state < 2) {
-            EpssDomain &d1 = gDom[1];
-            const int step = bigStep(ap, int(bigOffC) * 10, bigUp, bigDown);
-            if (step && d1.va && d1.voted >= 0) epssVote(1, rowStep(d1, d1.voted, step, d1.ceiling), step < 0 ? "bigoff-1 or more for 4 s" : "below bigoff-2 for 10 s");
-        } else bigUp = bigDown = 0;
-        if (thermBack && capMHz && gDom[0].va && gDom[0].voted >= 0) {
-            EpssDomain &d0 = gDom[0];
-            const int step = a510Step(ap, die, h, state, backTicks, warmTicks);
-            if (step > 0 && d0.khz[d0.voted] < d0.khz[d0Limit]) epssVote(0, rowStep(d0, d0.voted, +1, d0Limit), "below hot+2 for 30 s");
-            if (step < 0) {
-                const unsigned r = rowStep(d0, d0.voted, -1, d0.ceiling);
-                if (d0.khz[d0.voted] > 729600 && d0.khz[r] >= 729000) epssVote(0, r, "hot+3 or more for 10 s");
-            }
+        if (state >= 2 && gDom[0].va && gDom[0].voted >= 0) d0ThermCap = unsigned(gDom[0].voted);
+        if (d0ThermCap > d0Limit) d0ThermCap = d0Limit;
+        if (gBigCapped && !d1CapInit && gDom[1].va) {
+            d1ThermCap = gDom[1].ceiling;
+            d1CapInit = true;
         }
-        coolTicks = cool ? coolTicks + 1 : 0;
-        if (cool && coolTicks % 10 == 0) {
-            for (unsigned i = 0; i < 3; ++i) {
-                EpssDomain &d = gDom[i];
-                const unsigned limit = i == 0 ? d0Limit : d.ceiling;
-                if (!d.va || (i == 0 && !capMHz) || d.voted < 0 || d.khz[d.voted] >= d.khz[limit]) continue;
-                epssVote(i, rowStep(d, d.voted, +1, limit), "cool");
+        if (loadDvfs && &gts8_cluster_busy_pct) {
+            // Thermal ceilings still step identically to stock governor; load DVFS only scales within [floor, thermCap].
+            if (sharing && state < 2 && gDom[1].va) {
+                EpssDomain &d1 = gDom[1];
+                const int step = bigStep(ap, int(bigOffC) * 10, bigUp, bigDown);
+                if (step) d1ThermCap = rowStep(d1, int(d1ThermCap), step, d1.ceiling);
+                const uint32_t busy = gts8_cluster_busy_pct(gBigMask);
+                if (busy >= 40) {
+                    d1IdleTicks = 0;
+                    unsigned target = d1.voted < 0 ? d1ThermCap : unsigned(d1.voted);
+                    for (int k = 0; k < 3; ++k) target = rowStep(d1, int(target), +1, d1ThermCap);
+                    if (int(target) != d1.voted) epssVote(1, target, "load-up");
+                } else if (busy < 18) {
+                    if (++d1IdleTicks >= 3 && d1.voted > int(d1.minRow)) {
+                        unsigned target = rowStep(d1, d1.voted, -1, d1ThermCap);
+                        target = rowStep(d1, int(target), -1, d1ThermCap);
+                        if (int(target) != d1.voted) epssVote(1, target, "load-idle");
+                    }
+                } else {
+                    d1IdleTicks = 0;
+                }
+                if (d1.voted > int(d1ThermCap)) epssVote(1, d1ThermCap, "therm-cap");
+            } else {
+                bigUp = bigDown = d1IdleTicks = 0;
+            }
+            if (capMHz && gDom[0].va && state < 2) {
+                EpssDomain &d0 = gDom[0];
+                if (thermBack) {
+                    const int step = a510Step(ap, die, h, state, backTicks, warmTicks);
+                    if (step > 0 && d0ThermCap < d0Limit) d0ThermCap = rowStep(d0, int(d0ThermCap), +1, d0Limit);
+                    if (step < 0) {
+                        const unsigned r = rowStep(d0, int(d0ThermCap), -1, d0Limit);
+                        if (d0.khz[d0ThermCap] > 729600 && d0.khz[r] >= 729000) d0ThermCap = r;
+                    }
+                }
+                coolTicks = cool ? coolTicks + 1 : 0;
+                if (cool && coolTicks % 10 == 0) {
+                    if (d0ThermCap < d0Limit) d0ThermCap = rowStep(d0, int(d0ThermCap), +1, d0Limit);
+                    if (d1CapInit && gDom[1].va && d1ThermCap < gDom[1].ceiling) d1ThermCap = rowStep(gDom[1], int(d1ThermCap), +1, gDom[1].ceiling);
+                }
+                const uint32_t busy = gts8_cluster_busy_pct(0x0FULL);
+                const unsigned d0Floor = d0.minRow + 2 < d0.rows ? d0.minRow + 2 : d0.minRow;
+                if (busy >= 55) {
+                    d0IdleTicks = 0;
+                    if (d0.voted < int(d0ThermCap)) epssVote(0, d0ThermCap, "load-up");
+                } else if (busy < 25) {
+                    if (++d0IdleTicks >= 3 && d0.voted > int(d0Floor)) {
+                        const unsigned target = rowStep(d0, d0.voted, -1, d0ThermCap);
+                        if (target >= d0Floor && int(target) != d0.voted) epssVote(0, target, "load-idle");
+                    }
+                } else {
+                    d0IdleTicks = 0;
+                }
+                if (d0.voted > int(d0ThermCap)) epssVote(0, d0ThermCap, "therm-cap");
+            }
+        } else {
+            if (gBigCapped && state < 2 && gDom[0].va && capMHz && gDom[0].voted > int(d0Limit)) epssVote(0, d0Limit, "big cores share the load");
+            if (sharing && state < 2) {
+                EpssDomain &d1 = gDom[1];
+                const int step = bigStep(ap, int(bigOffC) * 10, bigUp, bigDown);
+                if (step && d1.va && d1.voted >= 0) epssVote(1, rowStep(d1, d1.voted, step, d1.ceiling), step < 0 ? "bigoff-1 or more for 4 s" : "below bigoff-2 for 10 s");
+            } else bigUp = bigDown = 0;
+            if (thermBack && capMHz && gDom[0].va && gDom[0].voted >= 0) {
+                EpssDomain &d0 = gDom[0];
+                const int step = a510Step(ap, die, h, state, backTicks, warmTicks);
+                if (step > 0 && d0.khz[d0.voted] < d0.khz[d0Limit]) epssVote(0, rowStep(d0, d0.voted, +1, d0Limit), "below hot+2 for 30 s");
+                if (step < 0) {
+                    const unsigned r = rowStep(d0, d0.voted, -1, d0.ceiling);
+                    if (d0.khz[d0.voted] > 729600 && d0.khz[r] >= 729000) epssVote(0, r, "hot+3 or more for 10 s");
+                }
+            }
+            coolTicks = cool ? coolTicks + 1 : 0;
+            if (cool && coolTicks % 10 == 0) {
+                for (unsigned i = 0; i < 3; ++i) {
+                    EpssDomain &d = gDom[i];
+                    const unsigned limit = i == 0 ? d0Limit : d.ceiling;
+                    if (!d.va || (i == 0 && !capMHz) || d.voted < 0 || d.khz[d.voted] >= d.khz[limit]) continue;
+                    epssVote(i, rowStep(d, d.voted, +1, limit), "cool");
+                }
             }
         }
         // Big cores: only on a valid, cool ap_therm.
@@ -1136,7 +1214,12 @@ void thermThread(void *, wait_result_t)
                 else if (gBigParkAll) bigApply(false, ap, "bigpark=1");
                 else if (state >= 2) bigApply(false, ap, "critical");
             } else if (!gBigParkAll && state < 2 && bigCoolTicks >= (gBigFreqWanted ? 20u : 60u) && (!gBigFreqWanted || gBigCapped)) {
-                if (gBigCapped) epssVote(1, gDom[1].minRow, "before the big cores start");   // and up from there (bigStep)
+                if (gBigCapped) {
+                    unsigned startRow = (loadDvfs && ap < int(bigOffC - 2) * 10) ? (gDom[1].minRow + gDom[1].ceiling) / 2 : gDom[1].minRow;
+                    while (startRow > gDom[1].minRow && gDom[1].turbo[startRow]) --startRow;
+                    if (loadDvfs) d1ThermCap = gDom[1].ceiling;
+                    epssVote(1, startRow, "before the big cores start");
+                }
                 bigApply(true, ap, gBigFreqWanted ? "cool for 10 s" : "cool for 30 s");
             }
             if (gBigOn) ++gBigOnTicks; else ++gBigOffTicks;

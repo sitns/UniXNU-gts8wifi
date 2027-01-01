@@ -172,7 +172,8 @@ old = '        if (getenv("SHENG_DIAG")) {\n            pthread_t telemetry;'
 replace(plugin, old, old.replace('getenv("SHENG_DIAG")', 'getenv("SHENG_DIAG") || getenv("NATIVE_METAL_CENSUS")'))
 
 old = "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
-replace('scripts/build-adreno-metal-bridge.py', old, old + "    '0015-gts8-extended-range-color-fetch.patch',\n"
+replace('scripts/build-adreno-metal-bridge.py', old, old + "    '0096-consumer-worker-start.patch',\n"
+        "    '0015-gts8-extended-range-color-fetch.patch',\n"
         "    '0016-gts8-force-emulated-simdgroups.patch',\n")
 for name in ('0015-gts8-extended-range-color-fetch.patch', '0016-gts8-force-emulated-simdgroups.patch'):
     shutil.copy(here / name, root / 'drivers/AdrenoMetal/bridge/patches/')
@@ -203,7 +204,7 @@ replace('drivers/AdrenoMetal/GpuScanoutPresenter.h', old, (
     "        [encoder setBuffer:source offset:0 atIndex:0];\n"
     "        [encoder setBuffer:target_ offset:0 atIndex:1];\n"
     "        [encoder setBytes:params length:sizeof params atIndex:3];\n"
-    "        [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (frame.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];\n"
+    "        [encoder dispatchThreadgroups:MTLSizeMake((frame.height + 15) / 16, (frame.width + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];\n"
     "        [encoder endEncoding];\n"
     "        [commands commit];\n"
     "        [commands waitUntilCompleted];\n"
@@ -224,38 +225,44 @@ entry:
   %ss = load i32, ptr addrspace(2) %pss, align 8
   %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
   %ds = load i32, ptr addrspace(2) %pds, align 4
-  %x = extractelement <2 x i32> %gid, i64 0
-  %y = extractelement <2 x i32> %gid, i64 1
-  %inx = icmp ult i32 %x, %w
-  %iny = icmp ult i32 %y, %h
+  ; Destination-order coordinates so consecutive gid.x threads emit coalesced 64-byte bursts to WC GOP scanout:
+  ;   rot 0: dst is w x h, dst(dx, dy) <- src(dx, dy)
+  ;   rot 1: dst is h x w, dst(dx, dy) <- src(dy, h - 1 - dx)
+  ;   rot 3: dst is h x w, dst(dx, dy) <- src(w - 1 - dy, dx)
+  %dx = extractelement <2 x i32> %gid, i64 0
+  %dy = extractelement <2 x i32> %gid, i64 1
+  %isrot = icmp ne i32 %rot, 0
+  %dw = select i1 %isrot, i32 %h, i32 %w
+  %dh = select i1 %isrot, i32 %w, i32 %h
+  %inx = icmp ult i32 %dx, %dw
+  %iny = icmp ult i32 %dy, %dh
   %in = and i1 %inx, %iny
   br i1 %in, label %body, label %done
 
 body:
-  %x64 = zext i32 %x to i64
-  %y64 = zext i32 %y to i64
-  %ss64 = zext i32 %ss to i64
-  %srow = mul i64 %y64, %ss64
-  %si = add i64 %srow, %x64
-  %sp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si
-  %v = load i32, ptr addrspace(1) %sp, align 4
-  %px = or i32 %v, -16777216
-  ; rotation 0: (row y, column x); 1: (row x, column h-1-y); 3: (row w-1-x, column y)
   %r1 = icmp eq i32 %rot, 1
   %r3 = icmp eq i32 %rot, 3
   %h1 = add i32 %h, -1
-  %ty = sub i32 %h1, %y
   %w1 = add i32 %w, -1
-  %tx = sub i32 %w1, %x
-  %row3 = select i1 %r3, i32 %tx, i32 %y
-  %row = select i1 %r1, i32 %x, i32 %row3
-  %col3 = select i1 %r3, i32 %y, i32 %x
-  %col = select i1 %r1, i32 %ty, i32 %col3
+  %sx3 = sub i32 %w1, %dy
+  %sx_n1 = select i1 %r3, i32 %sx3, i32 %dx
+  %sx = select i1 %r1, i32 %dy, i32 %sx_n1
+  %sy1 = sub i32 %h1, %dx
+  %sy_n1 = select i1 %r3, i32 %dx, i32 %dy
+  %sy = select i1 %r1, i32 %sy1, i32 %sy_n1
+  %sx64 = zext i32 %sx to i64
+  %sy64 = zext i32 %sy to i64
+  %ss64 = zext i32 %ss to i64
+  %srow = mul i64 %sy64, %ss64
+  %si = add i64 %srow, %sx64
+  %sp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si
+  %v = load i32, ptr addrspace(1) %sp, align 4
+  %px = or i32 %v, -16777216
+  %dx64 = zext i32 %dx to i64
+  %dy64 = zext i32 %dy to i64
   %ds64 = zext i32 %ds to i64
-  %row64 = zext i32 %row to i64
-  %col64 = zext i32 %col to i64
-  %drow = mul i64 %row64, %ds64
-  %di = add i64 %drow, %col64
+  %drow = mul i64 %dy64, %ds64
+  %di = add i64 %drow, %dx64
   %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di
   store i32 %px, ptr addrspace(1) %dp, align 4
   br label %done

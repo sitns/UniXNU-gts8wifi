@@ -199,8 +199,10 @@ void heapFree(void *q) {
   uint8_t *p = static_cast<uint8_t *>(q) - 16;
   IOFreeData(p, *reinterpret_cast<size_t *>(p));
 }
+uint32_t gWifiStackDebug;
 // A line equal to one of the last sixteen is left out; at most 4000 lines a boot.
 void logLine(int level, const char *line) {
+  if (level >= 7 && !gWifiStackDebug) return;
   static uint32_t recent[16], lines;
   uint32_t h = 2166136261u ^ uint32_t(level);
   for (const char *c = line; *c; ++c) h = (h ^ uint8_t(*c)) * 16777619u;
@@ -528,6 +530,7 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
   }
   uint32_t debug = 0;      // ath11k's debug classes (0x60: boot and QMI)
   PE_parse_boot_argn("gts8-wifi-debug", &debug, sizeof debug);
+  gWifiStackDebug = debug;
   board.diagnostics = debug;
   const uint8_t *image;
   size_t size = 0;
