@@ -34,3 +34,5 @@ CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 # The Adreno 730 and its Metal accelerator (IOGraphicsFamily's IOAccelerator on macOS): scripts/build-adreno730.py builds
 # build/adreno740/libAdreno740.a, which the kernel link force-loads; started by gts8-gpu=<mode> from the late display probe.
 CONFIG_XNU_NATIVE_ADRENO=y
+# Strip DEVELOPMENT UBSan signed-integer-overflow runtime (UniXNU 4e9ef649).
+CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"

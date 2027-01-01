@@ -1,0 +1,48 @@
+Export gts8_cluster_busy_pct(uint64_t mask) for load-aware EPSS DVFS.
+
+Placed after gts8-big-park.patch so cpu.c line numbers before gts8-big-park stay unchanged.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -228,7 +228,40 @@
+ 	const uint64_t mask = os_atomic_load(&sysctl_sched_recommended_cores, relaxed) & ~(1ULL << cpu);
+ 	sched_perfcontrol_update_recommended_cores_reason(mask, REASON_CLPC_USER, 0);
+ 	gts8_big_parked_at_boot |= 1ULL << cpu;
+ }
+ 
++/* Max busy percentage (0..100) across online CPUs in mask since previous call (independent of gts8_idle_report). */
++uint32_t gts8_cluster_busy_pct(uint64_t mask);
++uint32_t
++gts8_cluster_busy_pct(uint64_t mask)
++{
++	static uint64_t last_at[MAX_CPUS], last_ticks[MAX_CPUS];
++	const uint64_t now = mach_absolute_time();
++	const int max_cpu = ml_get_max_cpu_number();
++	uint32_t max_busy = 0;
++
++	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
++		if (!(mask & (1ULL << cpu))) {
++			continue;
++		}
++		const uint64_t cur = gts8_idle[cpu].ticks;
++		const uint64_t prev_t = last_at[cpu];
++		const uint64_t prev_wfi = last_ticks[cpu];
++		last_at[cpu] = now;
++		last_ticks[cpu] = cur;
++		if (prev_t == 0 || now <= prev_t) {
++			continue;
++		}
++		const uint64_t span = now - prev_t;
++		const uint64_t wfi_delta = cur >= prev_wfi ? cur - prev_wfi : 0;
++		const uint64_t idle_pct = wfi_delta >= span ? 100 : (wfi_delta * 100) / span;
++		const uint32_t busy = (uint32_t)(100 - idle_pct);
++		if (busy > max_busy) {
++			max_busy = busy;
++		}
++	}
++	return max_busy;
++}
++
+ #define CPUPM_IDLE_WFE 0x5310300
+ #define CPUPM_IDLE_TIMER_WFE 0x5310304

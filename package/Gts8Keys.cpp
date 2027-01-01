@@ -23,6 +23,7 @@
 // Boot arguments: gts8-keys=0 turns all of this off (no thread, no HID device); gts8-keys-lock=0 only darkens on the short press (the
 // lock shortcut is on by default since the account has a known password and no auto-login). Log lines start with "gts8-keys:".
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -42,11 +43,60 @@ namespace {
 constexpr uint64_t kSpmiCore = 0x0c400000, kSpmiObs = 0x0c440000;
 constexpr uint8_t kPonSid = 0, kPonPeriph = 0x13, kGpioSid = 1, kGpioPeriph = 0x8d, kRtSts = 0x10;
 unsigned gPowerBit = 7, gResinBit = 6;
-constexpr uint32_t kPollMs = 20, kLongPressMs = 1500;
-// The consumer report's bits (NativeHidInput report 2).
-constexpr uint32_t kVolumeUp = 1u << 2, kVolumeDown = 1u << 3;
-// A keyboard report through the sink: bit 31, modifiers in 15:8, one key in 23:16. Left Control (bit 0) + Left GUI (bit 3), Q (0x14).
-constexpr uint32_t kKeyboard = 1u << 31, kLockModifiers = 0x09, kShift = 0x02, kKeyQ = 0x14;
+constexpr uint32_t kPollMs = 20, kLongPressMs = 1500, kForceShutdownMs = 5000;
+// The consumer report's bits (NativeHidInput report 2): bit 1 Power (0x30), bit 2 Vol+, bit 3 Vol-.
+constexpr uint32_t kPower = 1u << 1, kVolumeUp = 1u << 2, kVolumeDown = 1u << 3;
+// A keyboard report through the sink: bit 31, modifiers in 15:8, one key in 23:16.
+// Left Control (0x01), Left Shift (0x02), Left Option (0x04), Left GUI/Cmd (0x08).
+constexpr uint32_t kKeyboard = 1u << 31, kCtrl = 0x01, kShift = 0x02, kLockModifiers = 0x09, kCleanShutMods = 0x0d, kKeyQ = 0x14;
+constexpr uint32_t kPsciFeatures = 0x8400000au, kPsciSystemOff = 0x84000008u, kPsciSystemReset = 0x84000009u;
+bool gLongAction = true;
+int (*gPrevHaltRestart)(unsigned int);
+bool gPsciOffAvail, gPsciResetAvail;
+uint64_t psciCall(uint32_t fid, uint64_t a1) {
+    register uint64_t x0 __asm__("x0") = fid, x1 __asm__("x1") = a1, x2 __asm__("x2") = 0, x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+    return x0;
+}
+int gts8HaltRestart(unsigned int type) {
+    IOLog("gts8-power: platform request %u (psci off=%d reset=%d)\n", type, gPsciOffAvail ? 1 : 0, gPsciResetAvail ? 1 : 0);
+    switch (type) {
+    case kPEHaltCPU:
+    case kPEUPSDelayHaltCPU:
+        if (gPsciOffAvail) {
+            const int64_t rc = int64_t(psciCall(kPsciSystemOff, 0));
+            IOLog("gts8-power: PSCI SYSTEM_OFF returned %lld\n", (long long)rc);
+        }
+        return gPrevHaltRestart ? gPrevHaltRestart(type) : -1;
+    case kPERestartCPU:
+        if (gPsciResetAvail) {
+            const int64_t rc = int64_t(psciCall(kPsciSystemReset, 0));
+            IOLog("gts8-power: PSCI SYSTEM_RESET returned %lld\n", (long long)rc);
+        }
+        return gPrevHaltRestart ? gPrevHaltRestart(type) : -1;
+    case kPEPanicRestartCPU:
+    case kPEPanicRestartCPUNoCallouts:
+        if (gPrevHaltRestart) return gPrevHaltRestart(type);
+        if (gPsciResetAvail) (void)psciCall(kPsciSystemReset, 0);
+        return -1;
+    case kPEPanicSync:
+    case kPEPagingOff:
+    case kPEPanicBegin:
+    case kPEPanicEnd:
+    case kPEPanicDiagnosticsDone:
+    case kPEPanicDiagnosticsInProgress:
+        return gPrevHaltRestart ? gPrevHaltRestart(type) : 0;
+    default:
+        return gPrevHaltRestart ? gPrevHaltRestart(type) : -1;
+    }
+}
+void gts8InstallPlatformPower() {
+    gPsciOffAvail = int32_t(psciCall(kPsciFeatures, kPsciSystemOff)) >= 0;
+    gPsciResetAvail = int32_t(psciCall(kPsciFeatures, kPsciSystemReset)) >= 0;
+    gPrevHaltRestart = __atomic_load_n(&PE_halt_restart, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&PE_halt_restart, gts8HaltRestart, __ATOMIC_RELEASE);
+    IOLog("gts8-power: PE_halt_restart installed (PSCI off=%d reset=%d, prev=%p)\n", gPsciOffAvail ? 1 : 0, gPsciResetAvail ? 1 : 0, (void *)gPrevHaltRestart);
+}
 
 vm_offset_t gCore, gObs;
 void (*volatile gSink)(void *, uint32_t);
@@ -125,7 +175,7 @@ void keysThread(void *, wait_result_t) {
     uint32_t stable = 0, last = 0xff, ignored = 0;
     bool baseline = false;
     uint64_t powerDownAt = 0, volumeDownAt = 0;
-    bool longLogged = false;
+    bool longLogged = false, forceShutSent = false;
     for (;;) {
         IOSleep(kPollMs);
         if (gWakeTries && ms() >= gWakeNext) {
@@ -163,10 +213,36 @@ void keysThread(void *, wait_result_t) {
         }
         const uint32_t reported = now & ~ignored;
         if (reported == (stable & ~ignored)) {
-            if ((stable & 1) && !longLogged && ms() - powerDownAt >= kLongPressMs) {
+            const uint64_t heldNow = (stable & 1) ? (ms() - powerDownAt) : 0;
+            if ((stable & 1) && !longLogged && heldNow >= kLongPressMs) {
                 longLogged = true;
                 gts8_keys_stats[7] = gts8_keys_stats[7] + 1;
-                IOLog("gts8-keys: power held %u ms: long press, nothing done\n", kLongPressMs);
+                if (gLongAction) {
+                    if (gts8_backlight_asleep()) { (void)gts8_backlight_power_key(); wakeMacos(); }
+                    send(kKeyboard | (kCtrl << 8));
+                    IOSleep(30);
+                    send(kPower);
+                    IOSleep(80);
+                    send(0);
+                    IOSleep(30);
+                    send(kKeyboard);
+                    IOLog("gts8-keys: power held %u ms: Control+Power sent (shutdown dialog)\n", kLongPressMs);
+                } else {
+                    IOLog("gts8-keys: power held %u ms: long press disabled (gts8-keys-long=0)\n", kLongPressMs);
+                }
+            }
+            if ((stable & 1) && !forceShutSent && heldNow >= kForceShutdownMs) {
+                forceShutSent = true;
+                if (gLongAction) {
+                    send(kKeyboard | (kCleanShutMods << 8));
+                    IOSleep(30);
+                    send(kPower);
+                    IOSleep(80);
+                    send(0);
+                    IOSleep(30);
+                    send(kKeyboard);
+                    IOLog("gts8-keys: power held %u ms: Control+Option+Command+Power sent (clean shutdown)\n", kForceShutdownMs);
+                }
             }
             continue;
         }
@@ -187,7 +263,7 @@ void keysThread(void *, wait_result_t) {
             if (asleep && held) wakeMacos();
         }
         if (changed & 1) {
-            if (stable & 1) {powerDownAt = ms(); longLogged = false; IOLog("gts8-keys: power pressed (PON %02x)\n", p & 0xff); continue;}
+            if (stable & 1) {powerDownAt = ms(); longLogged = false; forceShutSent = false; IOLog("gts8-keys: power pressed (PON %02x)\n", p & 0xff); continue;}
             const uint64_t held = ms() - powerDownAt;
             if (held >= kLongPressMs) {IOLog("gts8-keys: power released after %llu ms (long press, nothing done)\n", (unsigned long long)held); continue;}
             gts8_keys_stats[6] = gts8_keys_stats[6] + 1;
@@ -223,10 +299,13 @@ extern "C" void gts8_keys_start(void) {
     static bool started;
     if (started) return;
     started = true;
-    unsigned enabled = 1, lock = 1;
+    gts8InstallPlatformPower();
+    unsigned enabled = 1, lock = 1, longAct = 1;
     PE_parse_boot_argn("gts8-keys", &enabled, sizeof enabled);
     if (!enabled) {IOLog("gts8-keys: off (gts8-keys=0)\n"); return;}
     PE_parse_boot_argn("gts8-keys-lock", &lock, sizeof lock);
+    PE_parse_boot_argn("gts8-keys-long", &longAct, sizeof longAct);
+    gLongAction = longAct != 0;
     PE_parse_boot_argn("gts8-keys-pwr", &gPowerBit, sizeof gPowerBit);
     PE_parse_boot_argn("gts8-keys-resin", &gResinBit, sizeof gResinBit);
     if (gPowerBit > 7) gPowerBit = 7;

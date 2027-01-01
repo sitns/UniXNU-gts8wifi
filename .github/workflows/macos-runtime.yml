@@ -160,6 +160,8 @@ jobs:
           git clone -q --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
           git -C UniXNU checkout -q "${{ inputs.unixnu_ref }}"
           git -C UniXNU submodule update --init --depth 1 --jobs 8
+          git -C UniXNU/drivers/AdrenoMetal fetch -q --depth 1 origin a28c12ee2abee7ad6297c43f54a2629a6c3c33d1
+          git -C UniXNU/drivers/AdrenoMetal checkout -q a28c12ee2abee7ad6297c43f54a2629a6c3c33d1
           git -C UniXNU log --oneline -1
           for patch in device/patches/unixnu-gts8/*.patch; do git -C UniXNU apply "../$patch"; done
           python3 device/scripts/gpu-patches/apply.py UniXNU

@@ -45,3 +45,9 @@ gts8-steer-thread.patch
 gts8-img4-pace.patch
 # Two disjoint outside-memory banks (< 4 GiB low DRAM + 0x80B900000 mid-high DRAM) for ~6.3 GiB usable RAM.
 gts8-outside-two-segs.patch
+# Export gts8_cluster_busy_pct(mask) after gts8-big-park for load-aware DVFS.
+gts8-cluster-busy.patch
+# Strip DEVELOPMENT debug tracking & UBSan (UniXNU 4e9ef649).
+gts8-perf-strip-dev.patch
+# Guard PID 1 teardown and proc_rele(NULL) during clean macOS shutdown.
+gts8-shutdown-guard.patch
