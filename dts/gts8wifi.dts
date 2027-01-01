@@ -38,8 +38,15 @@
 };
 
 // cpu0-3 Cortex-A510 (E); cpu4-6 Cortex-A710 and cpu7 Cortex-X2 (P); MPIDR Affinity1 0x000-0x700.
-// No unixnu,cluster-type: the xnu-10063 BCM2837 config has MAX_CPU_CLUSTERS 1 and no HAS_CLUSTER, so a P core
-// becomes cluster 1 and the DEVELOPMENT assert in ml_parse_cpu_topology panics before the console (stage 0 hang).
+// xnu-12377 (macOS 27.3) sets MAX_CPU_CLUSTERS 2 and __ARM_AMP__ 1 (zzyf-sheng-amp.patch): E -> cluster 0, P -> cluster 1.
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
 
 // No storage, GPU or input component is selected for stage 0, so the nodes
 // stay disabled. Enabling them without a matching driver only publishes

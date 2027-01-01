@@ -196,6 +196,7 @@ extern "C" {volatile uint64_t (*native_adreno_tl)[8]=nullptr;volatile uint32_t n
  * events 1 and 3, [5] client queue, [6] the job's first buffer handle | its buffer count << 48, [7] the sequence number. */
 extern "C" {volatile uint64_t native_adreno_stall_log[32][8];volatile uint32_t native_adreno_stall_log_count;}
 extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+extern "C" void gts8_boost_activity(uint32_t hold_ms) __attribute__((weak_import));
 extern "C" {volatile uint32_t native_adreno_job_time[8];volatile uint64_t native_adreno_long_jobs[8][8],native_adreno_slow_jobs[16][8];
     volatile uint32_t native_adreno_stall_kick[26];}
 static uint64_t stall_kick_us;   /* when the last first stage acted (us, the submission clock) */
@@ -983,6 +984,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     if(preemption()) {fence_issued_=value;noteFence(value,uint8_t(index));}
     job->submit_us=clock && clock->now_us?clock->now_us(clock->cookie):0;
     if(clock && clock->now_us) {clock_now_=clock->now_us;clock_cookie_=clock->cookie;}
+    if(&gts8_boost_activity)gts8_boost_activity(250);
     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
     job->owner=next_owner_;next_owner_=0;
     job->is_ws=is_ws;

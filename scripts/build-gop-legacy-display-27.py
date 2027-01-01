@@ -636,7 +636,8 @@ compile_cpp(touch_sources['Gts8TouchProbe'][0], HID_OUT / 'Gts8TouchProbe.o',
              '-I', str(touch_sources['Gts8TouchProbe'][0].parent)))
 compile_cpp(touch_sources['HidInputProbe27'][0], HID_OUT / 'HidInputProbe27.o')
 compile_cpp(touch_sources['Gts8PogoProbe'][0], HID_OUT / 'Gts8PogoProbe.o',
-            ('-mgeneral-regs-only', '-I', str(touch_sources['Gts8PogoProbe'][0].parent)))
+            ('-mgeneral-regs-only', '-Wno-deprecated-anon-enum-enum-conversion',
+             '-I', str(touch_sources['Gts8PogoProbe'][0].parent)))
 hid_objects = [hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'Gts8TouchProbe.o', HID_OUT / 'HidInputProbe27.o', HID_OUT / 'Gts8PogoProbe.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 

@@ -158,7 +158,9 @@ uint32_t i2cXfer(uint8_t addr, const uint8_t *tx, unsigned txLen, uint8_t *rx, u
 constexpr unsigned kSlots = 10, kPanelW = 1600, kPanelH = 2560;
 // The HID side (NativeHidInput::touchSend) takes X in 0..30480 and Y in 0..20320 (the alioth contract).
 constexpr long kHidW = 30480, kHidH = 20320;
+extern "C" void gts8_boost_activity(uint32_t hold_ms) __attribute__((weak_import));
 void publish(unsigned count, const int *ids, const int *xs, const int *ys) {
+  if (&gts8_boost_activity) gts8_boost_activity(350);
   native_touch_seq = native_touch_seq + 1;
   __asm__ volatile("dmb ish" ::: "memory");
   native_touch_count = count;

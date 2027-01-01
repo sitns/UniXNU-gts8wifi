@@ -51,3 +51,13 @@ gts8-cluster-busy.patch
 gts8-perf-strip-dev.patch
 # Guard PID 1 teardown and proc_rele(NULL) during clean macOS shutdown.
 gts8-shutdown-guard.patch
+# UI-critical thread groups (WindowServer/render server) and fixed pending ageout (UniXNU upstream).
+arm64-ui-critical-tg-ageout.patch
+# Hotpath I-cache PIPT range invalidation, ish barriers, core TLB flush, and zero-latency idle pop bypass (UniXNU upstream).
+arm64-hotpath-cache-idle.patch
+# Isolate wireless/network/audio daemons from tg_system into strict-timer thread groups without ABI changes (UniXNU upstream).
+arm64-connectivity-tg-isolation.patch
+# Two-cluster AMP (__ARM_AMP__=1) + Edge preferred-pset routing: FIXPRI..DF -> P-cores, UT..BG -> E-cores (UniXNU-sheng).
+zzyf-sheng-amp.patch
+# Edge migration/steal matrix for 2-cluster AMP: P->E no_spill (UI stays on P), E->P weighted steal (UniXNU-sheng).
+zzzzzzzzzzz-sheng-edge-matrix.patch

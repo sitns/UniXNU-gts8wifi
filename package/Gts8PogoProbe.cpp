@@ -813,6 +813,7 @@ void mcuResetPulse() {
   IOSleep(10);
 }
 
+extern "C" void gts8_boost_activity(uint32_t hold_ms) __attribute__((weak_import));
 int pollOneEvent(bool &handshaked) {
   const uint8_t pollHdr[3] = {0x03, 0x00, 0x01};
   uint32_t wst = 0, rst = 0;
@@ -851,8 +852,10 @@ int pollOneEvent(bool &handshaked) {
   }
 
   if (epId == gts8_pogo::kEpKeypad) {
+    if (&gts8_boost_activity) gts8_boost_activity(350);
     gState.handleKeypad(payload, size_t(plen));
   } else if (epId == gts8_pogo::kEpTouchpad) {
+    if (&gts8_boost_activity) gts8_boost_activity(350);
     gState.handleTouchpad(payload, size_t(plen), nowMs());
   } else if (epId == gts8_pogo::kEpHall) {
     const bool wasClosed = gState.hallClosed;
@@ -1019,7 +1022,7 @@ extern "C" bool gts8_pogo_start(void) {
   IODelay(50);
 
   IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-      kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0xfffffff000ULL);
+      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), 4096, 0xfffffff000ULL);
   if (!mem || mem->prepare() != kIOReturnSuccess) {
     IOLog("gts8-pogo: DMA buffer alloc failed\n");
     return false;

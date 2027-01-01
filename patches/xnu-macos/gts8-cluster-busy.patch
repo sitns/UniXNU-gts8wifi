@@ -1,13 +1,14 @@
-Export gts8_cluster_busy_pct(uint64_t mask) for load-aware EPSS DVFS.
+Export gts8_cluster_busy_pct(uint64_t mask) for load-aware EPSS DVFS and
+gts8_idle_fast_boost(uint32_t us, uint32_t hold_ms) for deadline-based
+interactive idle-poll boost (independent of USB isoch gts8_idle_fast()).
 
 Placed after gts8-big-park.patch so cpu.c line numbers before gts8-big-park stay unchanged.
 
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 4cc0de0..172ea7c 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -228,7 +228,40 @@
- 	const uint64_t mask = os_atomic_load(&sysctl_sched_recommended_cores, relaxed) & ~(1ULL << cpu);
- 	sched_perfcontrol_update_recommended_cores_reason(mask, REASON_CLPC_USER, 0);
+@@ -233,6 +233,57 @@ gts8_cpu_park_big(int cpu, uint32_t phys)
  	gts8_big_parked_at_boot |= 1ULL << cpu;
  }
  
@@ -44,5 +45,46 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +	return max_busy;
 +}
 +
++/* Deadline-based interactive idle-poll boost (Touch/POGO/GPU submit), independent of USB isoch gts8_idle_fast(). */
++static uint64_t gts8_idle_boost_abs;
++static uint64_t gts8_idle_boost_until_abs;
++void gts8_idle_fast_boost(uint32_t us, uint32_t hold_ms);
++void
++gts8_idle_fast_boost(uint32_t us, uint32_t hold_ms)
++{
++	if (us == 0 || hold_ms == 0) {
++		return;
++	}
++	uint64_t abs = 0, hold_abs = 0;
++	nanoseconds_to_absolutetime((uint64_t)(us < 50 ? 50 : us) * NSEC_PER_USEC, &abs);
++	nanoseconds_to_absolutetime((uint64_t)(hold_ms > 5000 ? 5000 : hold_ms) * NSEC_PER_MSEC, &hold_abs);
++	const uint64_t until = mach_absolute_time() + hold_abs;
++	os_atomic_store(&gts8_idle_boost_abs, abs, relaxed);
++	os_atomic_max(&gts8_idle_boost_until_abs, until, relaxed);
++}
++
  #define CPUPM_IDLE_WFE 0x5310300
  #define CPUPM_IDLE_TIMER_WFE 0x5310304
+ 
+@@ -709,8 +760,20 @@ cpu_idle(void)
+ 			nanoseconds_to_absolutetime((uint64_t)(gts8_idle_poll_us > 100000 ? 100000 : gts8_idle_poll_us) * NSEC_PER_USEC,
+ 			    &gts8_idle_poll_abs);
+ 		}
++		const uint64_t now = mach_absolute_time();
++		uint64_t bound = gts8_idle_poll_abs;
+ 		const uint64_t fast = os_atomic_load(&gts8_idle_fast_abs, relaxed);
+-		const uint64_t poll = mach_absolute_time() + (fast != 0 && fast < gts8_idle_poll_abs ? fast : gts8_idle_poll_abs);
++		if (fast != 0 && fast < bound) {
++			bound = fast;
++		}
++		const uint64_t boost_until = os_atomic_load(&gts8_idle_boost_until_abs, relaxed);
++		if (now < boost_until) {
++			const uint64_t boost = os_atomic_load(&gts8_idle_boost_abs, relaxed);
++			if (boost != 0 && boost < bound) {
++				bound = boost;
++			}
++		}
++		const uint64_t poll = now + bound;
+ 		if (cpu_data_ptr->rtcPop > poll) {
+ 			setPop(poll);
+ 		}
