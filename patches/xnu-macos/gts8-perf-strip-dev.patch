@@ -85,3 +85,20 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
      TUNABLE_DT_CHECK_CHOSEN);
  
  MACHINE_TIMEOUT_DEV_WRITEABLE(interrupt_masked_timeout, "interrupt-masked",
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -5701,11 +5701,13 @@ sysctl_panic_test SYSCTL_HANDLER_ARGS
+ 	case 3:
+ 		sptm_vs_sptm_panic_test();
+ #endif /* CONFIG_SPTM */
++#if CONFIG_XNUPOST
+ 	case 4:
+ 		xnu_vs_xnu_panic_test();
+ 	case 5:
+ 		(void) ml_set_interrupts_enabled(false);
+ 		stack_overflow_panic_test();
++#endif /* CONFIG_XNUPOST */
+ 	case 6:
+ 		Debugger("panic_test");
+ 		break;
