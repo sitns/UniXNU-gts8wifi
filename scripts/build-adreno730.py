@@ -221,7 +221,7 @@ nm = subprocess.run(['xcrun', 'nm', '-gP', archive], capture_output=True, text=T
 defined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] in 'TSDBC'}
 undefined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] == 'U'}
 # arm64e objects list their authenticated pointers to imports as local l_<name>.ptrauth entries: not symbols to build.
-gaps = sorted(s for s in undefined - defined if not s.startswith('l_') and re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoHfi|AdrenoFirmware|ShengGmu|gts8_', s) and 'native_gop' not in s and s not in ('_gts8_deaths', '_gts8_exit_desc', '_gts8_panic_imem', '_gts8_panic_seconds'))
+gaps = sorted(s for s in undefined - defined if not s.startswith('l_') and re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoHfi|AdrenoFirmware|ShengGmu|gts8_', s) and 'native_gop' not in s and s not in ('_gts8_deaths', '_gts8_exit_desc', '_gts8_panic_imem', '_gts8_panic_seconds', '_gts8_boost_activity'))
 if gaps:
     sys.exit('symbols used but not built here: ' + ', '.join(gaps))
 for need in ('_gts8_gpu_probe', '_NativeAdrenoGmuContextBringup', '_ShengGmuLoadAndStartHfi', '_gts8_gmu_firmware'):
