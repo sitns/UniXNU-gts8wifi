@@ -844,7 +844,7 @@ int pollOneEvent(bool &handshaked) {
     return -1;
   }
 
-  if (plen >= 3 && payload[0] == 0x03 && payload[1] == 0x00 && payload[2] == 0x05) return 0;
+  if (plen >= 3 && payload[0] == 0x03 && payload[1] == 0x00 && payload[2] == gts8_pogo::kEpAccessory) return 0;
 
   if (gDebug) {
     IOLog("gts8-pogo: evt ep=%u len=%d b=%02x %02x %02x %02x\n", epId, plen,
