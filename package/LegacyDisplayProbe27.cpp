@@ -1719,6 +1719,7 @@ static void gts8GpuStart(void) {
 // controller (Gts8TouchProbe.cpp, native-touch=1), on their own thread: the HID start waits up to 5 s for IOHIDResource.
 int native_hid_input_probe(void);
 extern "C++" bool touchProbeStart(void);
+extern "C" bool gts8_pogo_start(void);
 extern volatile uint32_t native_touch_fail_step;
 extern "C" volatile uint32_t gts8_input_done;
 volatile uint32_t gts8_input_done;
@@ -1729,6 +1730,7 @@ static void gts8InputThread(void *, wait_result_t) {
         const bool started = touchProbeStart();
         IOLog("gts8 touch: hid %d, touch controller %s (step %u)\n", hid, started ? "started" : "not started", native_touch_fail_step);
     }
+    (void)gts8_pogo_start();
     __atomic_store_n(&gts8_input_done, 1u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }

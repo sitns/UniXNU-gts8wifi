@@ -627,7 +627,7 @@ for stem in ('hid-bindings', 'hid-addresses'):
 hid_late = HID_OUT / 'NativeHidInput.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
      HID_OUT / 'NativeHidInput.o', hid_late])
-touch_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}.cpp')) for stem in ('Gts8TouchProbe', 'HidInputProbe27')}
+touch_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}.cpp')) for stem in ('Gts8TouchProbe', 'HidInputProbe27', 'Gts8PogoProbe')}
 for stem, found in touch_sources.items():
     require(len(found) == 1, f'Expected one device package with {stem}.cpp, found {found}')
 compile_cpp(touch_sources['Gts8TouchProbe'][0], HID_OUT / 'Gts8TouchProbe.o',
@@ -635,7 +635,9 @@ compile_cpp(touch_sources['Gts8TouchProbe'][0], HID_OUT / 'Gts8TouchProbe.o',
              '-Wno-deprecated-anon-enum-enum-conversion',
              '-I', str(touch_sources['Gts8TouchProbe'][0].parent)))
 compile_cpp(touch_sources['HidInputProbe27'][0], HID_OUT / 'HidInputProbe27.o')
-hid_objects = [hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'Gts8TouchProbe.o', HID_OUT / 'HidInputProbe27.o']
+compile_cpp(touch_sources['Gts8PogoProbe'][0], HID_OUT / 'Gts8PogoProbe.o',
+            ('-mgeneral-regs-only', '-I', str(touch_sources['Gts8PogoProbe'][0].parent)))
+hid_objects = [hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'Gts8TouchProbe.o', HID_OUT / 'HidInputProbe27.o', HID_OUT / 'Gts8PogoProbe.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 
 # Bluetooth (bluetooth=1): the board probe (Gts8BluetoothProbe.cpp: QCA6490 power, QUP wrapper 2 SE5 UART, firmware from the payload
@@ -820,7 +822,7 @@ sources = [ROOT / 'drivers/GopFramebuffer' / name for name in (
     'NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPPresenter.cpp', 'NativeGOPWire.h', 'NativeGpuTrace.h',
     'NativeHalfCodes.h', 'NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')]
 sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
-sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27']]
+sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27'], *touch_sources['Gts8PogoProbe']]
 sources += [*bt_sources['Gts8BluetoothProbe.cpp'], *bt_sources['Gts8QbtBoot.c'], *bt_sources['Gts8QbtBoot.h'], *bt_c_sources[:4]]
 sources += [*usb_sources['Gts8UsbHost.cpp'], *usb_sources['QcomRpmh.c'], *usb_sources['QcomRpmh.h'], xhci_abi_path]
 sources += [*bl_sources['Gts8Backlight.cpp'], *bl_sources['Gts8BacklightSysctl.c'], *bl_sources['Gts8Keys.cpp']]

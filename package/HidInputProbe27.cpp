@@ -23,6 +23,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_buttons_allocate(void);
+extern "C" IOService *native_hid_pogo_allocate(void);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage, native_hid_resource_found;
@@ -217,6 +218,21 @@ int native_hid_input_probe(void) {
                             OSSafeReleaseNULL(buttons);
                         }
                         IOLog("gts8-keys: buttons HID device (consumer keys + keyboard for lock and wake) %s\n", started ? "started" : valid ? "NOT started" : "NOT created");
+                    }
+                    // Samsung Book Cover Keyboard + Touchpad (Gts8PogoProbe.cpp, gts8-pogo=0 disables):
+                    unsigned pogo = 1;
+                    PE_parse_boot_argn("gts8-pogo", &pogo, sizeof(pogo));
+                    if (pogo) {
+                        IOService *pogoDev = native_hid_pogo_allocate();
+                        const bool pValid = pogoDev && pogoDev->init();
+                        const bool pAttached = pValid && pogoDev->attach(resource);
+                        const bool pStarted = pAttached && pogoDev->start(resource);
+                        if (!pStarted) {
+                            if (pAttached) pogoDev->detach(resource);
+                            OSSafeReleaseNULL(pogoDev);
+                        }
+                        IOLog("gts8-pogo: HID device (keyboard + consumer + trackpad) %s\n",
+                              pStarted ? "started" : pValid ? "NOT started" : "NOT created");
                     }
                 } else result = 3;
             }
