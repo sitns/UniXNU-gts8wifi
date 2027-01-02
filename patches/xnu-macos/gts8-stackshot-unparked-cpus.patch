@@ -3,7 +3,8 @@ diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 +++ b/osfmk/arm/model_dep.c
 @@ -184,6 +184,41 @@
  /* Timeout for all processors responding to debug crosscall */
- MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 240000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
+-MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 240000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
++MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 2400000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
  
 +/*
 + * gts8wifi (UniXNU): a core leaves SIGPdisabled only when it takes its first IPI (cpu_signal_handler), and the CPU

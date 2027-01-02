@@ -23,7 +23,8 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_buttons_allocate(void);
-extern "C" IOService *native_hid_pogo_allocate(void);
+extern "C" IOService *native_hid_pogo_kbd_allocate(void);
+extern "C" IOService *native_hid_pogo_mouse_allocate(void);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage, native_hid_resource_found;
@@ -220,19 +221,30 @@ int native_hid_input_probe(void) {
                         IOLog("gts8-keys: buttons HID device (consumer keys + keyboard for lock and wake) %s\n", started ? "started" : valid ? "NOT started" : "NOT created");
                     }
                     // Samsung Book Cover Keyboard + Touchpad (Gts8PogoProbe.cpp, gts8-pogo=0 disables):
+                    // Split into two Built-In HID devices (Keyboard+Consumer and Relative Trackpad) so AppleUserHIDEventDriver
+                    // matches both collections cleanly with HIDRM state = Allowed.
                     unsigned pogo = 1;
                     PE_parse_boot_argn("gts8-pogo", &pogo, sizeof(pogo));
                     if (pogo) {
-                        IOService *pogoDev = native_hid_pogo_allocate();
-                        const bool pValid = pogoDev && pogoDev->init();
-                        const bool pAttached = pValid && pogoDev->attach(resource);
-                        const bool pStarted = pAttached && pogoDev->start(resource);
-                        if (!pStarted) {
-                            if (pAttached) pogoDev->detach(resource);
-                            OSSafeReleaseNULL(pogoDev);
+                        IOService *pogoKbd = native_hid_pogo_kbd_allocate();
+                        const bool kValid = pogoKbd && pogoKbd->init();
+                        const bool kAttached = kValid && pogoKbd->attach(resource);
+                        const bool kStarted = kAttached && pogoKbd->start(resource);
+                        if (!kStarted) {
+                            if (kAttached) pogoKbd->detach(resource);
+                            OSSafeReleaseNULL(pogoKbd);
                         }
-                        IOLog("gts8-pogo: HID device (keyboard + consumer + trackpad) %s\n",
-                              pStarted ? "started" : pValid ? "NOT started" : "NOT created");
+                        IOService *pogoMouse = native_hid_pogo_mouse_allocate();
+                        const bool mValid = pogoMouse && pogoMouse->init();
+                        const bool mAttached = mValid && pogoMouse->attach(resource);
+                        const bool mStarted = mAttached && pogoMouse->start(resource);
+                        if (!mStarted) {
+                            if (mAttached) pogoMouse->detach(resource);
+                            OSSafeReleaseNULL(pogoMouse);
+                        }
+                        IOLog("gts8-pogo: HID devices keyboard=%s trackpad=%s\n",
+                              kStarted ? "started" : kValid ? "NOT started" : "NOT created",
+                              mStarted ? "started" : mValid ? "NOT started" : "NOT created");
                     }
                 } else result = 3;
             }

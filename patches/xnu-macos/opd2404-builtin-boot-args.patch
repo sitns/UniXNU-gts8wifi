@@ -1,0 +1,47 @@
+From: OPD2404 Performance Optimization <opd2404@local>
+Subject: [PATCH] pexpert: fall back to PE_builtin_boot_args in PE_parse_boot_argn/str
+
+Match kperf-static-if-builtin-args.patch and UniXNU-sheng so board-level
+built-in boot arguments (such as validation_disables and timebase-user=1)
+apply consistently to both static_if_init() and PE_parse_boot_argn() /
+PE_parse_boot_arg_str() without overflowing DarwinBoot's 1024-byte
+BOOT_LINE_LENGTH command line. Command-line arguments always win.
+---
+ pexpert/gen/bootargs.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 1111111..2222222 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -188,13 +188,17 @@ gotit:
+ 	return arg_found;
+ }
+ 
++/* Weak default lives in osfmk/kern/static_if_common.c; board objects may override. */
++extern char PE_builtin_boot_args[];
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -214,7 +218,8 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
+-- 
+2.43.0

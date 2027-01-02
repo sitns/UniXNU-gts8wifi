@@ -25,8 +25,10 @@ extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((w
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change. With bit 31 set the
 // mask is a keyboard report instead (report 1): modifiers in bits 15:8, one key usage in bits 23:16 (0 releases every key).
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
-// Optional Samsung POGO keyboard + touchpad fed by Gts8PogoProbe.cpp: up to 9-byte HID report packed in (lo, byte8 | (len<<8)).
-extern "C" void native_pogo_set_sink(void (*)(void *, uint64_t, uint32_t), void *) __attribute__((weak_import));
+// Optional Samsung POGO keyboard + touchpad fed by Gts8PogoProbe.cpp (split HID devices so macOS matches Keyboard + Mouse cleanly).
+extern "C" void native_pogo_kbd_set_sink(void (*)(void *, uint64_t, uint32_t), void *) __attribute__((weak_import));
+extern "C" void native_pogo_mouse_set_sink(void (*)(void *, uint64_t, uint32_t), void *) __attribute__((weak_import));
+extern "C" volatile uint32_t gts8_pogo_stats[16] __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -76,11 +78,10 @@ static const unsigned char pointerDescriptor[]={
     0x05,0x0c,0x0a,0x38,0x02,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x01,0x81,0x06,
     0xc0,0xc0
 };
-// gts8wifi POGO Book Cover Keyboard + Touchpad (Gts8PogoProbe.cpp):
+// gts8wifi POGO Book Cover Keyboard (Gts8PogoProbe.cpp, dedicated keyboard+consumer HID device):
 //   Report 1 (9 B): 6-KRO USB HID keyboard (usages 0x00..0xFF).
 //   Report 2 (3 B): 16-bit Consumer Control usage array (brightness, media, volume, search).
-//   Report 3 (8 B): Relative mouse (3 buttons, 16-bit rel X/Y, 8-bit rel Wheel + AC Pan).
-static const unsigned char pogoDescriptor[]={
+static const unsigned char pogoKbdDescriptor[]={
     // Report 1: Keyboard
     0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,
     0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,
@@ -90,8 +91,11 @@ static const unsigned char pogoDescriptor[]={
     // Report 2: Consumer Control
     0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
     0x15,0x00,0x26,0xff,0x03,0x19,0x00,0x2a,0xff,0x03,0x75,0x10,0x95,0x01,0x81,0x00,
-    0xc0,
-    // Report 3: Relative Mouse + Wheel + AC Pan
+    0xc0
+};
+// gts8wifi POGO Book Cover Trackpad (Gts8PogoProbe.cpp, dedicated relative pointer HID device):
+//   Report 3 (8 B): Relative mouse (3 buttons, 16-bit rel X/Y, 8-bit rel Wheel + AC Pan).
+static const unsigned char pogoMouseDescriptor[]={
     0x05,0x01,0x09,0x02,0xa1,0x01,0x85,0x03,0x09,0x01,0xa1,0x00,
     0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x03,0x81,0x02,
     0x75,0x05,0x95,0x01,0x81,0x03,
@@ -365,7 +369,7 @@ class NativeHidInput : public IOHIDDevice {
     // gts8wifi macOS (Gts8Keys.cpp): a second device with only the keyboard and consumer collections, for the hardware buttons,
     // because the touch-pointer device describes nothing but its mice. It registers the buttons sink; the pointer device does not.
     bool buttonsOnly=false,buttonsSink=false;
-    bool pogoOnly=false,pogoSink=false;
+    bool pogoKbdOnly=false,pogoMouseOnly=false,pogoKbdSink=false,pogoMouseSink=false;
     bool eventDriverFound=false;
     // touch-pointer=1: one contact is button 1 at its position; two or more scroll (vertical motion of the first contact, wheel
     // units), and the press is not made again until every finger has lifted. No digitizer reports are sent then: a system that handles
@@ -556,7 +560,7 @@ class NativeHidInput : public IOHIDDevice {
                 reinterpret_cast<void *>(static_cast<uintptr_t>(hiLen)));
     }
     static IOReturn pogoAction(OSObject *owner,void *argLo,void *argHiLen,void *,void *) {
-        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self || !self->pogoOnly)return kIOReturnSuccess;
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self || (!self->pogoKbdOnly && !self->pogoMouseOnly))return kIOReturnSuccess;
         if(!self->hasEventDriverCached())return kIOReturnSuccess;
         const uint64_t lo=static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argLo));
         const uint32_t hiLen=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(argHiLen));
@@ -569,12 +573,24 @@ class NativeHidInput : public IOHIDDevice {
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
         native_hid_input_observed(4,result);
+        if(result==kIOReturnSuccess && &gts8_pogo_stats) {
+            const unsigned idx=self->pogoKbdOnly?12u:13u;
+            gts8_pogo_stats[idx]=gts8_pogo_stats[idx]+1u;
+        }
         return kIOReturnSuccess;
     }
     bool hasEventDriverCached() {
         if(!eventDriverFound) {
             IORegistryEntry *driver=eventDriver(this,4);
             eventDriverFound=driver!=nullptr;
+            if(driver && (buttonsOnly || pogoKbdOnly || pogoMouseOnly)) {
+                driver->setProperty("Built-In",true);
+                if(IORegistryEntry *parent=driver->getParentEntry(gIOServicePlane))parent->setProperty("Built-In",true);
+                if(&gts8_pogo_stats) {
+                    if(pogoKbdOnly)gts8_pogo_stats[14]=gts8_pogo_stats[14]|1u;
+                    if(pogoMouseOnly)gts8_pogo_stats[14]=gts8_pogo_stats[14]|2u;
+                }
+            }
             /* alioth-touch-edge=1 restores the edge hook; it is off by default.
              * The bit it sets is not in the FocalTech driver, not in sheng's probe and not in the
              * porting docs: it arrives with this shared HID component from pipa, whose panel is
@@ -594,7 +610,7 @@ class NativeHidInput : public IOHIDDevice {
         return eventDriverFound;
     }
     static bool hasEventDriver(IORegistryEntry *parent,unsigned depth) {return eventDriver(parent,depth)!=nullptr;}
-    // The IOHIDEventDriver below this device, if one has attached.
+    // The IOHIDEventDriver / IOHIDEventService (including DriverKit AppleUserHIDEventDriver) below this device.
     static IORegistryEntry *eventDriver(IORegistryEntry *parent,unsigned depth) {
         if(!depth)return nullptr;
         OSIterator *it=parent->getChildIterator(gIOServicePlane);if(!it)return nullptr;
@@ -602,7 +618,7 @@ class NativeHidInput : public IOHIDDevice {
         while(OSObject *child=it->getNextObject()) {
             IORegistryEntry *entry=OSDynamicCast(IORegistryEntry,child);
             if(!entry)continue;
-            found=entry->metaCast("IOHIDEventDriver")?entry:eventDriver(entry,depth-1);
+            found=(entry->metaCast("IOHIDEventDriver")||entry->metaCast("IOHIDEventService"))?entry:eventDriver(entry,depth-1);
             if(found)break;
         }
         it->release();return found;
@@ -611,8 +627,8 @@ class NativeHidInput : public IOHIDDevice {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         /* backboardd classifies a digitizer by properties on the event service it opened, not on
          * the device below it, so the checkpoint needs the driver, not this device. */
-        // The buttons device is no digitizer: no checkpoint (it would publish the digitizer pair on it) and no Home presses.
-        if(self->buttonsOnly || self->pogoOnly){self->hasEventDriverCached();source->setTimeoutMS(1000);return;}
+        // The buttons and POGO devices are no digitizers: no checkpoint (it would publish the digitizer pair on them) and no Home presses.
+        if(self->buttonsOnly || self->pogoKbdOnly || self->pogoMouseOnly){self->hasEventDriverCached();source->setTimeoutMS(1000);return;}
         IORegistryEntry *driver=eventDriver(self,4);
         native_hid_live_checkpoint(driver?driver:self);
         if(self->touchOnly || self->pointerMode){source->setTimeoutMS(1000);return;}   // no report 2 in either
@@ -636,16 +652,21 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setButtonsOnly() {buttonsOnly=true;}
-    void setPogoOnly() {pogoOnly=true;}
+    void setPogoKbdOnly() {pogoKbdOnly=true;}
+    void setPogoMouseOnly() {pogoMouseOnly=true;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}
     OSString *newProductString() const override {
-        return OSString::withCString(touchOnly?"Offline touch digitizer":buttonsOnly?"Built-in buttons":pogoOnly?"Book Cover Keyboard":"Offline HID input probe");
+        return OSString::withCString(touchOnly?"Offline touch digitizer":buttonsOnly?"Built-in buttons":pogoKbdOnly?"Book Cover Keyboard":pogoMouseOnly?"Book Cover Trackpad":"Offline HID input probe");
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
-        if(pogoOnly) {
-            *out=IOBufferMemoryDescriptor::withBytes(pogoDescriptor,sizeof(pogoDescriptor),kIODirectionNone);
+        if(pogoKbdOnly) {
+            *out=IOBufferMemoryDescriptor::withBytes(pogoKbdDescriptor,sizeof(pogoKbdDescriptor),kIODirectionNone);
+            return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        }
+        if(pogoMouseOnly) {
+            *out=IOBufferMemoryDescriptor::withBytes(pogoMouseDescriptor,sizeof(pogoMouseDescriptor),kIODirectionNone);
             return *out?kIOReturnSuccess:kIOReturnNoMemory;
         }
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
@@ -669,15 +690,26 @@ public:
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
+        const bool isPogo=pogoKbdOnly||pogoMouseOnly;
         unsigned touch=0;
-        touchEnabled=!buttonsOnly && !pogoOnly && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
-        {unsigned pointer=0;pointerMode=!touchOnly && !pogoOnly && touchEnabled && PE_parse_boot_argn("touch-pointer",&pointer,sizeof(pointer)) && pointer==1;}
+        touchEnabled=!buttonsOnly && !isPogo && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
+        {unsigned pointer=0;pointerMode=!touchOnly && !isPogo && touchEnabled && PE_parse_boot_argn("touch-pointer",&pointer,sizeof(pointer)) && pointer==1;}
         if(pointerMode)setProperty("TouchPointer",true);
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
         // and backboardd takes each as the whole touch set, so no two fingers are ever down together for UIKit (no pinch, no
         // multi-finger or system gestures).
         if(touchOnly||touchEnabled){setProperty("Built-In",true);setProperty("DisplayIntegrated",true);setProperty("DigitizerCollectionDispatch",true);}
+        // macOS 27.3 HIDRM (Accessory Security): devices lacking Built-In=true are classified as "External device detected, state = Unknown"
+        // while HIDRM_EnrollmentPending=1, causing AppleUserHIDEventDriver to quarantine/drop input reports. Mark built-in buttons and the
+        // magnetic POGO Book Cover Keyboard/Trackpad as Built-In before IOHIDDevice::start publishes the IOHIDInterface.
+        if(buttonsOnly||isPogo){setProperty("Built-In",true);}
+        if(isPogo) {
+            setProperty("VendorID",0x04e8ULL,32);
+            setProperty("ProductID",pogoKbdOnly?0xa035ULL:0xa036ULL,32);
+            setProperty("CountryCode",0ULL,32);
+            setProperty("LocationID",pogoKbdOnly?0x504f4701ULL:0x504f4702ULL,32);
+        }
         if(!IOHIDDevice::start(provider))return false;
         timer=IOTimerEventSource::timerEventSource(this,tick);
         if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
@@ -687,10 +719,12 @@ public:
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
         // The buttons sink: the buttons device, or the combined device when it has the consumer collection (not the pointer device).
-        buttonsSink=!touchOnly && !pogoOnly && (buttonsOnly || !pointerMode) && &native_buttons_set_sink;
+        buttonsSink=!touchOnly && !isPogo && (buttonsOnly || !pointerMode) && &native_buttons_set_sink;
         if(buttonsSink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
-        pogoSink=pogoOnly && &native_pogo_set_sink;
-        if(pogoSink)native_pogo_set_sink(&NativeHidInput::pogoNotify,this);
+        pogoKbdSink=pogoKbdOnly && &native_pogo_kbd_set_sink;
+        if(pogoKbdSink)native_pogo_kbd_set_sink(&NativeHidInput::pogoNotify,this);
+        pogoMouseSink=pogoMouseOnly && &native_pogo_mouse_set_sink;
+        if(pogoMouseSink)native_pogo_mouse_set_sink(&NativeHidInput::pogoNotify,this);
         setProperty("OfflineInputProbe",true);
         native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
@@ -698,7 +732,8 @@ public:
     void stop(IOService *provider) override {
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
         if(buttonsSink)native_buttons_set_sink(nullptr,nullptr);
-        if(pogoSink)native_pogo_set_sink(nullptr,nullptr);
+        if(pogoKbdSink)native_pogo_kbd_set_sink(nullptr,nullptr);
+        if(pogoMouseSink)native_pogo_mouse_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }
@@ -708,4 +743,5 @@ OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
 extern "C" IOService *native_hid_buttons_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setButtonsOnly();return device;}
-extern "C" IOService *native_hid_pogo_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setPogoOnly();return device;}
+extern "C" IOService *native_hid_pogo_kbd_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setPogoKbdOnly();return device;}
+extern "C" IOService *native_hid_pogo_mouse_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setPogoMouseOnly();return device;}

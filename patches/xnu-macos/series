@@ -61,3 +61,25 @@ arm64-connectivity-tg-isolation.patch
 zzyf-sheng-amp.patch
 # Edge migration/steal matrix for 2-cluster AMP: P->E no_spill (UI stays on P), E->P weighted steal (UniXNU-sheng).
 zzzzzzzzzzz-sheng-edge-matrix.patch
+# Fix arm64e IOWorkLoop passive misclassification of IOInterruptEventSource/USB completers (UniXNU upstream).
+arm64e-workloop-active-eventsource.patch
+# Batch pmap_remove preemption-disabled spans to eliminate 31ms teardown stalls (UniXNU upstream).
+arm64-pmap-remove-batch.patch
+# Warn aging daemons before idle demotion under memory pressure (UniXNU upstream).
+arm64-memorystatus-idle-warn.patch
+# Proactive macOS swapfile creation and swapout instead of Jetsam SIGKILL storms (UniXNU upstream).
+macos-jetsam-swap-policy.patch
+# Restore macOS pageout file-cache protection and cold anonymous compression under CONFIG_JETSAM (UniXNU upstream).
+xnuconfig-macos-pageout-balance.patch
+# Lazy COW dyld shared region to eliminate 114 MiB unnest storms on process launch (UniXNU upstream).
+switch-dyld-shared-region-lazy-cow.patch
+# Stable bindfs fsid/UUID so lsd stops burning 100% CPU rebuilding LaunchServices store (UniXNU-caihong).
+upstream-bindfs-stable-fsid-uuid-and-ls-store-persist.patch
+# Advertise SM8450 HW AES/SHA1/SHA256/PMULL in commpage from ID_AA64ISAR0_EL1 (UniXNU-caihong).
+upstream-arm64-commpage-crypto-from-isar0.patch
+# Enable ARMv8.5 SSBS default in userland (UniXNU-caihong).
+upstream-arm64-user-ssbs-default.patch
+# Rate-limit host VM stats count queries to reduce lock contention (UniXNU-caihong).
+upstream-host-vm-stats-count-ratelimit.patch
+# Fall back to PE_builtin_boot_args in PE_parse_boot_argn/str (UniXNU-caihong).
+opd2404-builtin-boot-args.patch

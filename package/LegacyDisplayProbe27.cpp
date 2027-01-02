@@ -568,6 +568,11 @@ extern volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));
 extern volatile uint64_t armcpu_ipi_sent __attribute__((weak_import));
 extern volatile uint64_t armcpu_ipi_interrupts __attribute__((weak_import));
 extern void armcpu_sgi_selfprobe(uint64_t *out) __attribute__((weak_import));
+extern int armcpu_board_ipi_enable(uint32_t) __attribute__((weak_import));
+extern volatile uint32_t armcpu_core_sgi[8] __attribute__((weak_import));
+extern volatile uint32_t gts8_pogo_stats[16] __attribute__((weak_import));
+extern struct vnode *rootvnode;
+extern volatile uint32_t armcpu_smp_running;
 }
 extern "C" int sync(proc_t, void *, int32_t *) __attribute__((weak_import));
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -906,13 +911,54 @@ bool bigDomain(unsigned i, unsigned capMHz) {
     d.va = va;   // the governor may move it from here on
     return true;
 }
+volatile bool gBoardIpiActive;
+volatile uint32_t gBoardIpiMask;
+
+void gts8IpiThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "gts8-ipi-init");
+    unsigned want = 3, cores = 0xff;
+    PE_parse_boot_argn("gts8-ipi", &want, sizeof want);
+    PE_parse_boot_argn("gts8-ipi-cores", &cores, sizeof cores);
+    if (want != 3 || !&armcpu_board_ipi_enable || !&armcpu_core_sgi) {
+        printf("gts8-ipi: post-boot board SPI-IPI skipped (gts8-ipi=%u)\n", want);
+        thread_terminate(current_thread());
+        return;
+    }
+    // Wait until root is mounted plus 12 s settle time so early UFS/SMP bring-up never overlaps SPI-IPI activation.
+    for (unsigned i = 0; i < 1200 && !rootvnode; ++i) IOSleep(100);
+    unsigned cpus = 8;
+    PE_parse_boot_argn("cpus", &cpus, sizeof cpus);
+    const unsigned wantSmp = cpus > 1 && cpus <= 8 ? cpus - 1 : 7;
+    for (unsigned i = 0; i < 500 && armcpu_smp_running < wantSmp; ++i) IOSleep(10);
+    IOSleep(12000);
+    const ml_topology_info_t *topo = ml_get_topology_info();
+    const unsigned ncpu = topo && topo->num_cpus <= 8 ? topo->num_cpus : 8;
+    uint32_t mask = 0;
+    for (unsigned c = 0; c < ncpu; ++c) {
+        if (!(cores & (1u << c))) continue;
+        const int rc = armcpu_board_ipi_enable(c);
+        IOSleep(250);
+        if (rc == 0) mask |= (1u << c);
+        printf("gts8-ipi: post-boot SPI-IPI cpu%u rc=%d took=%llu\n", c, rc, (unsigned long long)armcpu_core_sgi[c]);
+    }
+    __atomic_store_n(&gBoardIpiMask, mask, __ATOMIC_RELEASE);
+    if (mask) __atomic_store_n(&gBoardIpiActive, true, __ATOMIC_RELEASE);
+    printf("gts8-ipi: board SPI-IPI active mask=0x%x (cpus=%u)\n", mask, ncpu);
+    thread_terminate(current_thread());
+}
+
 void bigThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-big");
-    unsigned bigMHz = 1120;
+    unsigned bigMHz = 1800, x2MHz = 1900, x2on = 1;
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
-    if (bigMHz > 2500) bigMHz = 2500;   // A710 tops out near 2496 MHz; the 52 C governor (bigfreq=1) still throttles the heat
-    for (unsigned i = 0; i < 300 && !gBigMask; ++i) IOSleep(1000);
-    IOSleep(40000);   // the boot's first rush
+    PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
+    PE_parse_boot_argn("x2on", &x2on, sizeof x2on);
+    if (bigMHz > 2500) bigMHz = 2500;
+    if (x2MHz > 2500) x2MHz = 2500;
+    for (unsigned i = 0; i < 600 && !gBigMask; ++i) IOSleep(50);
+    // Wait for root mount + 5 s settle (down from 40 s so desktop login and early UI launch get P-cores immediately).
+    for (unsigned i = 0; i < 600 && !rootvnode; ++i) IOSleep(100);
+    IOSleep(5000);
     if (!gBigMask) {printf("gts8-big: no big cores (cpus=)\n"); thread_terminate(current_thread()); return;}
     const unsigned cpu = unsigned(__builtin_ctzll(gBigMask));
     bigSay("timing a loop on the first big core as the boot loader left it");
@@ -921,35 +967,49 @@ void bigThread(void *, wait_result_t) {
     if (bigDomain(1, bigMHz)) {
         IOSleep(50);
         const unsigned alone = bigMeasure(cpu);
-        printf("gts8-big: cpu%u at about %u MHz with only its own domain voted to %u MHz\n", cpu, alone, gDom[1].khz[gDom[1].ceiling] / 1000);
+        printf("gts8-big: cpu%u at about %u MHz with d1 voted to %u MHz\n", cpu, alone, gDom[1].khz[gDom[1].ceiling] / 1000);
         unsigned now = alone;
         const unsigned limit = gDom[1].khz[gDom[1].ceiling] / 1000 * 115 / 100;
-        if (!now || now > limit) {
-            // the X2 is not used: its lowest row
-            if (bigDomain(2, 0)) {IOSleep(50); now = bigMeasure(cpu); printf("gts8-big: cpu%u at about %u MHz with both domains voted\n", cpu, now);}
+        // Always initialize & cap Domain 2 (Cortex-X2) as well: x2cap when x2on=1, lowest row when x2on=0.
+        const bool d2ok = bigDomain(2, x2on == 1 ? x2MHz : 0);
+        if (d2ok) {
+            IOSleep(50);
+            now = bigMeasure(cpu);
+            printf("gts8-big: cpu%u at about %u MHz with d2 voted to %u MHz (x2on=%u)\n",
+                   cpu, now, gDom[2].khz[gDom[2].ceiling] / 1000, x2on);
+        } else if (x2on == 1) {
+            // Safety guard: never allow an uncapped Cortex-X2 to be unparked.
+            const ml_topology_info_t *topo = ml_get_topology_info();
+            for (unsigned c = 0; topo && c < topo->num_cpus; ++c) {
+                if (((topo->cpus[c].phys_id >> 8) & 0xff) == 7) gBigMask &= ~(1ULL << topo->cpus[c].cpu_id);
+            }
+            printf("gts8-big: d2 cap unavailable; excluding X2 from gBigMask (0x%llx)\n", (unsigned long long)gBigMask);
         }
         gBigCapped = now && now <= limit;
     }
     printf("gts8-big: %s\n", gBigCapped ? "the cap holds: the governor may use the big cores" : "no cap: the big cores stay parked");
     for (unsigned k = 0; gBigCapped && k < 120; ++k) {
         IOSleep(30000);
-        if (gBigOn) printf("gts8-big: cpu%u about %u MHz, vote row %d (%u MHz)\n", cpu, bigMeasure(cpu), gDom[1].voted, gDom[1].khz[gDom[1].voted] / 1000);
+        if (gBigOn) printf("gts8-big: cpu%u about %u MHz, d1 row %d (%u MHz), d2 row %d (%u MHz)\n",
+                           cpu, bigMeasure(cpu),
+                           gDom[1].voted, gDom[1].va && gDom[1].voted >= 0 ? gDom[1].khz[gDom[1].voted] / 1000 : 0,
+                           gDom[2].voted, gDom[2].va && gDom[2].voted >= 0 ? gDom[2].khz[gDom[2].voted] / 1000 : 0);
     }
     thread_terminate(current_thread());
 }
-// While capped big cores run (gBigCapped && gBigOn), called every 500 ms with ap in 0.1 C: -1 one A710 row lower, +1 one higher, 0 stay. The board is held
-// by speed, not by switching the cores: down every 4 s from 1 C below bigoff, up every 10 s below 2 C under it. From bigoff on they are parked.
+// While capped big cores run (gBigCapped && gBigOn), called every 500 ms with ap in 0.1 C:
+// gentle easing starts at bigoff - 3.0 C (54 C at bigoff=57 C, 1 row per 2.5 s) and recovers below bigoff - 4.0 C (1 row per 4.0 s).
 int bigStep(int ap, int off, unsigned &coolFor, unsigned &warmFor) {
-    warmFor = ap >= off - 40 ? warmFor + 1 : 0;
-    coolFor = ap < off - 50 ? coolFor + 1 : 0;
-    if (warmFor >= 3) {warmFor = 0; return -1;}
-    if (coolFor >= 10) {coolFor = 0; return 1;}
+    warmFor = ap >= off - 30 ? warmFor + 1 : 0;
+    coolFor = ap < off - 40 ? coolFor + 1 : 0;
+    if (warmFor >= 5) {warmFor = 0; return -1;}
+    if (coolFor >= 8) {coolFor = 0; return 1;}
     return 0;
 }
 void thermThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "gts8-therm");
-    unsigned capMHz = 1574, bigMHz = 1200, x2MHz = 1200, hot = gBigFreqWanted ? 51 : 46;   // bigfreq=1: smooth easing from 51 C, critical 55 C
+    unsigned capMHz = 1574, bigMHz = 1800, x2MHz = 1900, hot = gBigFreqWanted ? 53 : 46;   // bigfreq=1: hot 53 C, critical 57 C, emergency 60 C
     PE_parse_boot_argn("cpucap", &capMHz, sizeof capMHz);
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
     PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
@@ -984,12 +1044,10 @@ void thermThread(void *, wait_result_t)
     unsigned tick = 0, coolTicks = 0, backTicks = 0, warmTicks = 0, thermBack = 1, loadDvfs = 1;
     PE_parse_boot_argn("thermback", &thermBack, sizeof thermBack);
     PE_parse_boot_argn("loaddvfs", &loadDvfs, sizeof loadDvfs);
-    unsigned d0IdleTicks = 0, d1IdleTicks = 0;
-    unsigned d0ThermCap = gDom[0].ceiling, d1ThermCap = 0;
-    bool d1CapInit = false;
-    // bigfreq=1: on at 50 C for 10 s and at the lowest speed first, slower from 51 C, off at 52 C (the owner's limits, 2026-12-09; with 48 and 49 C they were at 633 MHz or off whenever there was work, v193), and the A510 at most littlecap= MHz while the big cores run: 1574 MHz needs
-    // 812 mV, 1171 MHz 704 mV, and the A710 do the work for less heat.
-    unsigned bigOnC = gBigFreqWanted ? 52 : 42, bigOffC = gBigFreqWanted ? 55 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
+    unsigned d0IdleTicks = 0, d1IdleTicks = 0, d2IdleTicks = 0;
+    unsigned d0ThermCap = gDom[0].ceiling, d1ThermCap = 0, d2ThermCap = 0;
+    bool d1CapInit = false, d2CapInit = false;
+    unsigned bigOnC = gBigFreqWanted ? 54 : 42, bigOffC = gBigFreqWanted ? 57 : 45, parkAll = 0, x2on = 1, littleMHz = 1200;
     PE_parse_boot_argn("littlecap", &littleMHz, sizeof littleMHz);
     unsigned littleRow = gDom[0].ceiling, bigUp = 0, bigDown = 0, bigWs = 1;
     PE_parse_boot_argn("bigws", &bigWs, sizeof bigWs);
@@ -1048,16 +1106,19 @@ void thermThread(void *, wait_result_t)
                 const uint32_t x = native_legacy_transfer_calls;
                 const uint32_t frames = x - gpuLastTransfer;
                 gpuLastTransfer = x;
-                if (boostActive || frames >= 1) {
-                    gpuHighHold = 60;    // 1.5 s full gpu-pin on any interaction or presented frame
-                    gpuMidHold = 180;    // 4.5 s total (1.5 s high + 3.0 s mid) before idle level 1
+                if (boostActive || frames >= 2) {
+                    gpuHighHold = 12;    // 300 ms burst at gpu-pin on active interaction or multi-frame motion
+                    gpuMidHold = 60;     // 1.5 s mid before settling to idle level 1
+                } else if (frames == 1) {
+                    if (gpuMidHold < 40) gpuMidHold = 40; // single frame (cursor blink): mid clock, avoid thermal burn
+                    if (gpuHighHold) --gpuHighHold;
                 } else {
                     if (gpuHighHold) --gpuHighHold;
                     if (gpuMidHold) --gpuMidHold;
                 }
                 const uint32_t mid = gGpuBusyLevel > 6 ? 6u : gGpuBusyLevel;
                 uint32_t want = gpuHighHold ? gGpuBusyLevel : (gpuMidHold ? mid : 1u);
-                if (gThermState >= 2 && want > 8) want = 8;
+                if (gThermState >= 2 && want > 6) want = 6;
                 if (native_gpu_dcvs[1] != want) native_gpu_dcvs[1] = want;
                 if (want > 1) ++gpuBusyFastTicks;
             }
@@ -1065,6 +1126,10 @@ void thermThread(void *, wait_result_t)
                 if (gBigCapped && gBigOn && gDom[1].va && d1CapInit && gDom[1].voted < int(d1ThermCap)) {
                     d1IdleTicks = 0;
                     epssVote(1, d1ThermCap, "boost", false);
+                }
+                if (gBigCapped && gBigOn && x2on == 1 && gDom[2].va && d2CapInit && gDom[2].voted < int(d2ThermCap)) {
+                    d2IdleTicks = 0;
+                    epssVote(2, d2ThermCap, "boost", false);
                 }
                 if (capMHz && gDom[0].va && gDom[0].voted < int(d0ThermCap)) {
                     d0IdleTicks = 0;
@@ -1094,7 +1159,7 @@ void thermThread(void *, wait_result_t)
         const int die = gBigDieX10 > gLitDieX10 ? gBigDieX10 : gLitDieX10;
         const int h = int(gHotX10);
         // A state is entered at its threshold and left only 1 C (ap) / 3 C (die) below it, one state at a time.
-        const int apAt[4] = {0, h, h + 40, h + 90 < 580 ? h + 90 : 580}, dieAt[4] = {0, 750, 850, 950};
+        const int apAt[4] = {0, h, h + 40, h + 70 < 600 ? h + 70 : 600}, dieAt[4] = {0, 750, 850, 950};
         int state = 0;
         for (int k = 3; k >= 1 && !state; --k)
             if ((ap != kNoTemp && ap >= apAt[k]) || die >= dieAt[k]) state = k;
@@ -1122,19 +1187,23 @@ void thermThread(void *, wait_result_t)
                 for (unsigned t = 0; t < d0.rows; ++t) if (!d0.turbo[t] && d0.khz[t] <= 729600 && d0.khz[t] >= d0.khz[r]) r = t;
                 epssVote(0, r, "critical");
             }
-        } else if (state == 1) {
-            for (unsigned i = gBigCapped ? 2 : 1; i < 3; ++i)   // capped A710: bigStep below
+        } else if (state == 1 && !gBigCapped) {
+            for (unsigned i = 1; i < 3; ++i)
                 if (gDom[i].va) epssVote(i, rowStep(gDom[i], gDom[i].voted, -1, gDom[i].ceiling), "hot");
         }
         const bool sharing = gBigCapped && gBigOn;
-        // While big cores run (or when warm), cap A510 at littleRow (1171 MHz @ 704 mV) to save thermal headroom for A710;
-        // while big cores are parked and cool, let A510 reach full cpucap (1574 MHz) for responsive UI.
-        const unsigned d0Limit = ((sharing || state >= 1) && littleRow < gDom[0].ceiling) ? littleRow : gDom[0].ceiling;
+        // Keep A510 at full cpucap (1574 MHz) while cool so E-cores carry background & overflow work quickly;
+        // ease A510 down to littleRow (1171 MHz) only when warm (state >= 1).
+        const unsigned d0Limit = (state >= 1 && littleRow < gDom[0].ceiling) ? littleRow : gDom[0].ceiling;
         if (state >= 2 && gDom[0].va && gDom[0].voted >= 0) d0ThermCap = unsigned(gDom[0].voted);
         if (d0ThermCap > d0Limit) d0ThermCap = d0Limit;
         if (gBigCapped && !d1CapInit && gDom[1].va) {
             d1ThermCap = gDom[1].ceiling;
             d1CapInit = true;
+        }
+        if (gBigCapped && !d2CapInit && gDom[2].va) {
+            d2ThermCap = gDom[2].ceiling;
+            d2CapInit = true;
         }
         const bool slowBoostActive = mach_absolute_time() < __atomic_load_n(&gBoostUntilAbs, __ATOMIC_RELAXED);
         if (loadDvfs && &gts8_cluster_busy_pct) {
@@ -1142,16 +1211,20 @@ void thermThread(void *, wait_result_t)
             if (sharing && state < 2 && gDom[1].va) {
                 EpssDomain &d1 = gDom[1];
                 const int step = bigStep(ap, int(bigOffC) * 10, bigUp, bigDown);
-                if (step) d1ThermCap = rowStep(d1, int(d1ThermCap), step, d1.ceiling);
-                const uint32_t busy = gts8_cluster_busy_pct(gBigMask);
-                if (slowBoostActive || busy >= 35) {
+                if (step) {
+                    d1ThermCap = rowStep(d1, int(d1ThermCap), step, d1.ceiling);
+                    if (x2on == 1 && d2CapInit && gDom[2].va)
+                        d2ThermCap = rowStep(gDom[2], int(d2ThermCap), step, gDom[2].ceiling);
+                }
+                const uint32_t busy1 = gts8_cluster_busy_pct(gBigMask & 0x70ULL);
+                if (slowBoostActive || busy1 >= 30) {
                     d1IdleTicks = 0;
                     unsigned target = slowBoostActive ? d1ThermCap : (d1.voted < 0 ? d1ThermCap : unsigned(d1.voted));
                     if (!slowBoostActive) {
                         for (int k = 0; k < 3; ++k) target = rowStep(d1, int(target), +1, d1ThermCap);
                     }
                     if (int(target) != d1.voted) epssVote(1, target, "load-up", false);
-                } else if (busy < 15) {
+                } else if (busy1 < 15) {
                     if (++d1IdleTicks >= 3 && d1.voted > int(d1.minRow)) {
                         unsigned target = rowStep(d1, d1.voted, -1, d1ThermCap);
                         target = rowStep(d1, int(target), -1, d1ThermCap);
@@ -1161,8 +1234,30 @@ void thermThread(void *, wait_result_t)
                     d1IdleTicks = 0;
                 }
                 if (d1.voted > int(d1ThermCap)) epssVote(1, d1ThermCap, "therm-cap");
+
+                if (x2on == 1 && d2CapInit && gDom[2].va) {
+                    EpssDomain &d2 = gDom[2];
+                    const uint32_t busy2 = gts8_cluster_busy_pct(gBigMask & 0x80ULL);
+                    if (slowBoostActive || busy2 >= 25) {
+                        d2IdleTicks = 0;
+                        unsigned target = slowBoostActive ? d2ThermCap : (d2.voted < 0 ? d2ThermCap : unsigned(d2.voted));
+                        if (!slowBoostActive) {
+                            for (int k = 0; k < 3; ++k) target = rowStep(d2, int(target), +1, d2ThermCap);
+                        }
+                        if (int(target) != d2.voted) epssVote(2, target, "load-up", false);
+                    } else if (busy2 < 12) {
+                        if (++d2IdleTicks >= 3 && d2.voted > int(d2.minRow)) {
+                            unsigned target = rowStep(d2, d2.voted, -1, d2ThermCap);
+                            target = rowStep(d2, int(target), -1, d2ThermCap);
+                            if (int(target) != d2.voted) epssVote(2, target, "load-idle", false);
+                        }
+                    } else {
+                        d2IdleTicks = 0;
+                    }
+                    if (d2.voted > int(d2ThermCap)) epssVote(2, d2ThermCap, "therm-cap");
+                }
             } else {
-                bigUp = bigDown = d1IdleTicks = 0;
+                bigUp = bigDown = d1IdleTicks = d2IdleTicks = 0;
             }
             if (capMHz && gDom[0].va && state < 2) {
                 EpssDomain &d0 = gDom[0];
@@ -1178,6 +1273,7 @@ void thermThread(void *, wait_result_t)
                 if (cool && coolTicks % 10 == 0) {
                     if (d0ThermCap < d0Limit) d0ThermCap = rowStep(d0, int(d0ThermCap), +1, d0Limit);
                     if (d1CapInit && gDom[1].va && d1ThermCap < gDom[1].ceiling) d1ThermCap = rowStep(gDom[1], int(d1ThermCap), +1, gDom[1].ceiling);
+                    if (d2CapInit && gDom[2].va && d2ThermCap < gDom[2].ceiling) d2ThermCap = rowStep(gDom[2], int(d2ThermCap), +1, gDom[2].ceiling);
                 }
                 const uint32_t busy = gts8_cluster_busy_pct(0x0FULL);
                 const unsigned d0Floor = d0.minRow + 2 < d0.rows ? d0.minRow + 2 : d0.minRow;
@@ -1237,6 +1333,12 @@ void thermThread(void *, wait_result_t)
                     while (startRow > gDom[1].minRow && gDom[1].turbo[startRow]) --startRow;
                     if (loadDvfs) d1ThermCap = gDom[1].ceiling;
                     epssVote(1, startRow, "before the big cores start");
+                    if (x2on == 1 && gDom[2].va) {
+                        unsigned x2Row = (loadDvfs && ap < int(bigOffC - 2) * 10) ? (gDom[2].minRow + gDom[2].ceiling) / 2 : gDom[2].minRow;
+                        while (x2Row > gDom[2].minRow && gDom[2].turbo[x2Row]) --x2Row;
+                        if (loadDvfs) d2ThermCap = gDom[2].ceiling;
+                        epssVote(2, x2Row, "before X2 starts");
+                    }
                 }
                 bigApply(true, ap, gBigFreqWanted ? "cool for 4 s" : "cool for 30 s");
             }
@@ -1262,9 +1364,10 @@ void thermThread(void *, wait_result_t)
                          (unsigned long long)gBigOnTicks / 2, (unsigned long long)gBigOffTicks / 2, gBigTransitions);
             }
             const uint32_t boostsNow = __atomic_load_n(&gBoostEvents, __ATOMIC_RELAXED);
-            printf("gts8-therm: %s | ap %s big %s lit %s C | d0 %u MHz (row %d) d1 %u MHz (row %d/%u) boosts +%u%s\n", kThermStateName[state], a, b, l,
+            printf("gts8-therm: %s | ap %s big %s lit %s C | d0 %u MHz (r%d) d1 %u MHz (r%d/%u) d2 %u MHz (r%d/%u) boosts +%u%s\n", kThermStateName[state], a, b, l,
                    gDom[0].va ? epssNowKHz(gDom[0]) / 1000 : 0, gDom[0].voted,
                    gDom[1].va && gDom[1].voted >= 0 ? gDom[1].khz[gDom[1].voted] / 1000 : 0, gDom[1].voted, d1ThermCap,
+                   gDom[2].va && gDom[2].voted >= 0 ? gDom[2].khz[gDom[2].voted] / 1000 : 0, gDom[2].voted, d2ThermCap,
                    boostsNow - lastBoostReport, big);
             lastBoostReport = boostsNow;
         }
@@ -1302,6 +1405,8 @@ void gts8ThermStart()
     if (kernel_thread_start(thermThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     thread = THREAD_NULL;
     if (gBigFreqWanted && kernel_thread_start(bigThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    thread = THREAD_NULL;
+    if (kernel_thread_start(gts8IpiThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 }
 extern "C" void gts8_boost_activity(uint32_t hold_ms);
@@ -1316,7 +1421,8 @@ extern "C" void gts8_boost_activity(uint32_t hold_ms)
     while (until > cur && !__atomic_compare_exchange_n(&gBoostUntilAbs, &cur, until, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
     __atomic_fetch_add(&gBoostEvents, 1u, __ATOMIC_RELAXED);
-    if (&gts8_idle_fast_boost) gts8_idle_fast_boost(250, hold_ms);
+    // Only shorten idlepoll (to 1000 us) before board SPI-IPIs are enabled; once hardware IPIs are live, skip spurious timer wakes.
+    if (&gts8_idle_fast_boost && !__atomic_load_n(&gBoardIpiActive, __ATOMIC_RELAXED)) gts8_idle_fast_boost(1000, hold_ms);
     const uint32_t busyLvl = __atomic_load_n(&gGpuBusyLevel, __ATOMIC_RELAXED);
     if (&native_gpu_dcvs && busyLvl) {
         const uint32_t want = gThermState >= 2 && busyLvl > 8 ? 8u : busyLvl;
@@ -1451,41 +1557,20 @@ void gts8SpiProbe() {
     }
     ++step;
 }
-// gts8-ipi=3 (off by default): XNU's own IPIs, turned on for one core at a time, every 20 s from about 90 s after the log started, each step
-// written to the log before it is done. gts8-ipi-cores=<bits> chooses the cores (default f). Then, with every report, how many IPIs each core took.
-extern "C" int armcpu_board_ipi_enable(uint32_t) __attribute__((weak_import));
-extern "C" volatile uint32_t armcpu_core_sgi[8] __attribute__((weak_import));
+// gts8-ipi=3 is activated post-boot by gts8IpiThread (independent of log=1); here we only report per-core SGI/SPI-IPI deltas.
 void gts8IpiSteps() {
-    static int step = -1;
-    static unsigned cores = 0xf, on;
     static uint32_t last[8];
-    if (step == -1) {
-        unsigned want = 0;
-        step = PE_parse_boot_argn("gts8-ipi", &want, sizeof want) && want == 3 && &armcpu_board_ipi_enable && &armcpu_core_sgi ? 0 : 1000;
-        PE_parse_boot_argn("gts8-ipi-cores", &cores, sizeof cores);
+    const uint32_t on = __atomic_load_n(&gBoardIpiMask, __ATOMIC_ACQUIRE);
+    if (!on || !&armcpu_core_sgi) return;
+    char line[320] = {};
+    unsigned used = 0;
+    for (unsigned c = 0; c < 8 && used < sizeof line; ++c) {
+        const uint32_t n = armcpu_core_sgi[c];
+        if (on & (1u << c))
+            used += unsigned(snprintf(line + used, sizeof line - used, " cpu%u %u (+%u)", c, n, uint32_t(n - last[c])));
+        last[c] = n;
     }
-    if (step >= 1000 || (step == 0 && gts8_log_sequence < 45)) return;
-    if (on) {
-        char line[300] = {};
-        unsigned used = 0;
-        for (unsigned c = 0; c < 8 && used < sizeof line; ++c) {
-            const uint32_t n = armcpu_core_sgi[c];
-            if (on & 1u << c) used += unsigned(snprintf(line + used, sizeof line - used, " cpu%u %llu (+%llu)", c, (unsigned long long)n, (unsigned long long)uint32_t(n - last[c])));
-            last[c] = n;
-        }
-        printf("gts8-ipi: step: taken so far:%s\n", line);
-    }
-    const unsigned core = unsigned(step / 2);
-    if (core >= 8) return;
-    if (!(cores & 1u << core)) {step += 2; return;}
-    if (step % 2 == 0) printf("gts8-ipi: step: next: IPIs on for core %u; if the log ends soon after this, that core's are the problem\n", core);
-    else {
-        const int e = armcpu_board_ipi_enable(core);
-        if (!e) on |= 1u << core;
-        IOSleep(50);
-        printf("gts8-ipi: step: core %u on: %d, it took %llu\n", core, e, (unsigned long long)armcpu_core_sgi[core]);
-    }
-    ++step;
+    printf("gts8-ipi: board SPI-IPI taken:%s\n", line);
 }
 // After each gts8-cpu report: the user stacks of the user threads that used a tenth of a core or more in it, three shots 150 ms apart
 // (what a busy daemon calls; a shot is the thread's last kernel entry). At most 4 rounds for each process name and 12 names, so a
@@ -1686,6 +1771,11 @@ void gts8LogThread(void *, wait_result_t)
             }
             // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
             if (gts8_wifi_report) gts8_wifi_report();
+            if (&gts8_pogo_stats && gts8_log_sequence % 15 == 0) {
+                const volatile uint32_t *p = gts8_pogo_stats;
+                printf("gts8-pogo: stat init=%x cbcr=%x fw=%x dfs=%x flags=%x hs=%u/%u err=%u/%u last=%x pkt=%u/%u hid=%u/%u drv=%x ver=%x\n",
+                       p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+            }
             gts8IpiReport();
             gts8ThermWatch();
             // Every 30 s: the threads that used the most CPU time (gts8-cpu:).
