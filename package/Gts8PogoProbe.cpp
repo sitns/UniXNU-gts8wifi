@@ -819,27 +819,26 @@ void sleepMsCb(void *, uint32_t ms) { IOSleep(ms); }
 
 gts8_pogo::PogoState gState;
 
-void powerOffMcu() {
-  // Never leave NRST HIGH while VDDO is LOW (prevents back-powering STM32 through ESD clamp diode).
+void powerCycleMcuRecovery() {
+  // Only used during I2C fault recovery: clean VDDO drop with NRST=0, then bring VDDO=1 and release NRST.
   pinOut(gPinSwclk, false);
   pinOut(gPinNrst, false);
   pinOut(gPinVddo, false);
-}
-
-void powerOnMcuWithPor() {
-  pinOut(gPinSwclk, false);
-  pinOut(gPinNrst, false);
+  IOSleep(50);
   pinOut(gPinVddo, true);
-  IOSleep(10);          // let VDDO stabilize while STM32 is held in reset
+  IOSleep(15);
   pinOut(gPinNrst, true);
-  IOSleep(50);          // STM32 app boot
+  IOSleep(80);
 }
 
 void mcuResetPulse() {
+  // Keep VDDO (GPIO70) HIGH: stm32@2a is the tablet mainboard's internal POGO bridge MCU.
+  pinOut(gPinSwclk, false);
+  pinOut(gPinVddo, true);
   pinOut(gPinNrst, false);
-  IOSleep(5);
+  IOSleep(10);
   pinOut(gPinNrst, true);
-  IOSleep(50);
+  IOSleep(80);
 }
 
 bool runHandshake() {
@@ -970,21 +969,59 @@ void pogoThread(void *, wait_result_t) {
 
   bool attached = false;
   bool handshaked = false;
+  bool connIgnore = false; // auto-set if STM32 answers I2C even while GPIO59 reads 0
   uint64_t detachStartMs = 0;
   uint64_t lastEventMs = 0;
   uint64_t lastHsRetryMs = 0;
   unsigned i2cErrors = 0;
   unsigned hsRetries = 0;
 
-  powerOffMcu();
+  // Power ON internal STM32 bridge MCU (GPIO70=HIGH, matches stock DTBO ldo_gpio4 output-high) and pulse NRST cleanly once.
+  // VDDO MUST stay HIGH even while no keyboard is snapped on, because the internal STM32 itself drives GPIO59 (conn) and GPIO71 (attn).
+  mcuResetPulse();
   IOSleep(100);
+  const bool initConn = pinRead(gPinConn);
+  const bool initAttn = pinRead(gPinAttn);
+  IOLog("gts8-pogo: post-POR state conn=%u attn=%u vddo=%u nrst=%u\n",
+        initConn ? 1u : 0u, initAttn ? 1u : 0u, pinRead(gPinVddo) ? 1u : 0u, pinRead(gPinNrst) ? 1u : 0u);
+
+  // Startup probe: always attempt handshake once after POR even if conn==0 so we immediately see STM32 presence & handle any conn polarity.
+  if (initConn || !initAttn) {
+    attached = true;
+  }
+  if (runHandshake()) {
+    attached = true;
+    handshaked = true;
+    if (!pinRead(gPinConn)) {
+      connIgnore = true;
+      IOLog("gts8-pogo: STM32 responded with GPIO59=0; polling ATTN directly\n");
+    }
+    lastEventMs = nowMs();
+  }
+  IOLog("gts8-pogo: startup probe done: conn=%u attn=%u attached=%u hs=%u ver=%08x last_i2c=%08x\n",
+        pinRead(gPinConn) ? 1u : 0u, pinRead(gPinAttn) ? 1u : 0u, attached ? 1u : 0u, handshaked ? 1u : 0u,
+        gts8_pogo_stats[15], gts8_pogo_stats[9]);
+  lastHsRetryMs = nowMs();
 
   for (;;) {
-    const bool conn = pinRead(gPinConn);
-    updateLiveStats(attached, handshaked, conn);
+    const bool connRaw = pinRead(gPinConn);
+    if (connRaw && connIgnore) connIgnore = false; // GPIO59 came alive -> resume normal attach/detach tracking
+    const bool conn = connIgnore ? true : connRaw;
+    updateLiveStats(attached, handshaked, connRaw);
+
     if (!attached) {
       if (!conn) {
-        IOSleep(50);
+        // Even while detached, if ATTN goes LOW (STM32 signalling keyboard event), wake up and handshake!
+        if (!pinRead(gPinAttn)) {
+          IOLog("gts8-pogo: ATTN low while conn=0, probing STM32\n");
+          attached = true;
+          connIgnore = true;
+          handshaked = false;
+          lastEventMs = nowMs();
+          lastHsRetryMs = lastEventMs;
+          continue;
+        }
+        IOSleep(30);
         continue;
       }
       attached = true;
@@ -994,20 +1031,19 @@ void pogoThread(void *, wait_result_t) {
       hsRetries = 0;
       gState.hallClosed = false;
       gState.touchpadEnabled = true;
-      IOLog("gts8-pogo: keyboard attached (GPIO59=1), powering VDDO + clean POR (GPIO70=1, NRST pulse)\n");
-      powerOnMcuWithPor();
+      IOLog("gts8-pogo: keyboard attached (GPIO59=1, attn=%u), starting handshake\n", pinRead(gPinAttn) ? 1u : 0u);
       lastEventMs = nowMs();
       lastHsRetryMs = lastEventMs;
 
       for (unsigned w = 0; w < 300; ++w) {
-        if (!pinRead(gPinConn)) break;
+        if (!connIgnore && !pinRead(gPinConn)) break;
         if (!pinRead(gPinAttn)) {
           if (pollOneEvent(handshaked) > 0) lastEventMs = nowMs();
           if (handshaked) break;
         }
         IOSleep(2);
       }
-      if (!handshaked && pinRead(gPinConn)) {
+      if (!handshaked && (connIgnore || pinRead(gPinConn))) {
         IOLog("gts8-pogo: no ATTN handshake within 600 ms (attn=%u), trying direct handshake\n", pinRead(gPinAttn) ? 1u : 0u);
         handshaked = runHandshake();
         lastHsRetryMs = nowMs();
@@ -1020,9 +1056,8 @@ void pogoThread(void *, wait_result_t) {
       const uint64_t t = nowMs();
       if (!detachStartMs) {
         detachStartMs = t;
-        powerOffMcu();
       } else if (t - detachStartMs >= 250) {
-        IOLog("gts8-pogo: keyboard detached (GPIO59=0)\n");
+        IOLog("gts8-pogo: keyboard detached (GPIO59=0); keeping VDDO=1 for hotplug detect\n");
         gState.releaseAll();
         attached = false;
         handshaked = false;
@@ -1035,9 +1070,6 @@ void pogoThread(void *, wait_result_t) {
       continue;
     } else if (detachStartMs) {
       detachStartMs = 0;
-      powerOnMcuWithPor();
-      handshaked = false;
-      lastHsRetryMs = nowMs();
     }
 
     // Never deadlock in !handshaked when ATTN stays high: retry direct handshake every 250 ms,
@@ -1055,11 +1087,9 @@ void pogoThread(void *, wait_result_t) {
           lastEventMs = now;
         } else if (++hsRetries >= 5) {
           hsRetries = 0;
-          IOLog("gts8-pogo: 5 handshake retries failed, reinitializing SE18 + power-cycling MCU\n");
-          powerOffMcu();
-          IOSleep(50);
+          IOLog("gts8-pogo: 5 handshake retries failed, reinitializing SE18 + power-cycling STM32\n");
           seGeniInit100k();
-          powerOnMcuWithPor();
+          powerCycleMcuRecovery();
           lastHsRetryMs = nowMs();
         }
       }
@@ -1068,7 +1098,7 @@ void pogoThread(void *, wait_result_t) {
     }
 
     bool didWork = false;
-    for (unsigned burst = 0; burst < 16 && !pinRead(gPinAttn) && pinRead(gPinConn); ++burst) {
+    for (unsigned burst = 0; burst < 16 && !pinRead(gPinAttn) && (connIgnore || pinRead(gPinConn)); ++burst) {
       const int rc = pollOneEvent(handshaked);
       if (rc < 0) {
         if (++i2cErrors >= 5) {
@@ -1174,13 +1204,20 @@ extern "C" bool gts8_pogo_start(void) {
   gClkLevel = level;
   gts8_pogo_stats[3] = level | ((dfsr & 1u) << 8);
 
+  // Log raw boot GPIO states before touching them (verifies ABL/UEFI default states of VDDO/NRST/CONN/ATTN).
+  IOLog("gts8-pogo: boot pins conn=%x/%x attn=%x/%x vddo=%x/%x nrst=%x/%x swclk=%x/%x\n",
+        rd(gPinConn, 0), rd(gPinConn, 4), rd(gPinAttn, 0), rd(gPinAttn, 4),
+        rd(gPinVddo, 0), rd(gPinVddo, 4), rd(gPinNrst, 0), rd(gPinNrst, 4),
+        rd(gPinSwclk, 0), rd(gPinSwclk, 4));
   // Pins: GPIO68/69 func 1 (qup18) + pull-up, GPIO71 (attn) input no-pull, GPIO59 (conn) input no-pull;
-  // hold SWCLK=0, NRST=0, VDDO=0 until pogoThread powers up cleanly on attach.
+  // enable VDDO (GPIO70=HIGH) right away for the internal STM32 bridge MCU (matches DTBO ldo_gpio4 output-high).
   wr(gPinSda, 0, (1u << 2) | 3u);
   wr(gPinScl, 0, (1u << 2) | 3u);
   wr(gPinAttn, 0, 0);
   wr(gPinConn, 0, 0);
-  powerOffMcu();
+  pinOut(gPinSwclk, false);
+  pinOut(gPinVddo, true);
+  pinOut(gPinNrst, true);
   IODelay(50);
 
   IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(

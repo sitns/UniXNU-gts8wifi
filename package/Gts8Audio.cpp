@@ -82,7 +82,10 @@ unsigned gBits = 3;
 // Announces a first access and returns once the announcement has been written out (three log rounds, at most 20 s).
 }  // namespace
 extern "C" void gts8_audio_announce(const char *what) {
+    static int logOn = -1;
+    if (logOn < 0) { unsigned v = 0; logOn = PE_parse_boot_argn("log", &v, sizeof v) && v == 1; }
     LOG("first access to %s next; if the log ends here, that access stopped the board (clear its gts8-aud bit to skip it)", what);
+    if (!logOn) return; // daily boot has no gts8LogThread: never sleep 20 s per audio init step!
     const uint64_t want = gts8_log_sequence + 3;
     for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
 }

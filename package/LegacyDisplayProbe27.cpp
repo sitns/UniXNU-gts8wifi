@@ -835,7 +835,10 @@ extern "C" processor_t cpu_to_processor(int cpu);
 extern "C" processor_t thread_bind(processor_t processor);
 extern "C" int cpu_number(void);
 void bigSay(const char *what) {
+    static int logOn = -1;
+    if (logOn < 0) { unsigned v = 0; logOn = PE_parse_boot_argn("log", &v, sizeof v) && v == 1; }
     printf("gts8-big: next: %s; if the log ends here or the watchdog speaks, that stopped the core\n", what);
+    if (!logOn) return; // daily boot has no gts8LogThread: never sleep 20 s per register read!
     const uint64_t want = gts8_log_sequence + 2;
     for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
 }
@@ -924,13 +927,13 @@ void gts8IpiThread(void *, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
-    // Wait until root is mounted plus 12 s settle time so early UFS/SMP bring-up never overlaps SPI-IPI activation.
+    // Wait until root is mounted plus 6 s settle time so early UFS/SMP bring-up never overlaps SPI-IPI activation.
     for (unsigned i = 0; i < 1200 && !rootvnode; ++i) IOSleep(100);
     unsigned cpus = 8;
     PE_parse_boot_argn("cpus", &cpus, sizeof cpus);
     const unsigned wantSmp = cpus > 1 && cpus <= 8 ? cpus - 1 : 7;
     for (unsigned i = 0; i < 500 && armcpu_smp_running < wantSmp; ++i) IOSleep(10);
-    IOSleep(12000);
+    IOSleep(6000);
     const ml_topology_info_t *topo = ml_get_topology_info();
     const unsigned ncpu = topo && topo->num_cpus <= 8 ? topo->num_cpus : 8;
     uint32_t mask = 0;
@@ -949,7 +952,7 @@ void gts8IpiThread(void *, wait_result_t) {
 
 void bigThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-big");
-    unsigned bigMHz = 1800, x2MHz = 1900, x2on = 1;
+    unsigned bigMHz = 1450, x2MHz = 1500, x2on = 1;
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
     PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
     PE_parse_boot_argn("x2on", &x2on, sizeof x2on);
@@ -998,18 +1001,18 @@ void bigThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 // While capped big cores run (gBigCapped && gBigOn), called every 500 ms with ap in 0.1 C:
-// gentle easing starts at bigoff - 3.0 C (54 C at bigoff=57 C, 1 row per 2.5 s) and recovers below bigoff - 4.0 C (1 row per 4.0 s).
+// start gentle easing early at bigoff - 4.5 C (52.5 C at bigoff=57 C) so ap_therm stabilizes cleanly without ever hitting 57 C critical!
 int bigStep(int ap, int off, unsigned &coolFor, unsigned &warmFor) {
-    warmFor = ap >= off - 30 ? warmFor + 1 : 0;
-    coolFor = ap < off - 40 ? coolFor + 1 : 0;
-    if (warmFor >= 5) {warmFor = 0; return -1;}
-    if (coolFor >= 8) {coolFor = 0; return 1;}
+    warmFor = ap >= off - 45 ? warmFor + 1 : 0;
+    coolFor = ap < off - 55 ? coolFor + 1 : 0;
+    if (warmFor >= 4) {warmFor = 0; return -1;}
+    if (coolFor >= 6) {coolFor = 0; return 1;}
     return 0;
 }
 void thermThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "gts8-therm");
-    unsigned capMHz = 1574, bigMHz = 1800, x2MHz = 1900, hot = gBigFreqWanted ? 53 : 46;   // bigfreq=1: hot 53 C, critical 57 C, emergency 60 C
+    unsigned capMHz = 1574, bigMHz = 1450, x2MHz = 1500, hot = gBigFreqWanted ? 53 : 46;   // bigfreq=1: hot 53 C, critical 57 C, emergency 60 C
     PE_parse_boot_argn("cpucap", &capMHz, sizeof capMHz);
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
     PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
@@ -1196,6 +1199,8 @@ void thermThread(void *, wait_result_t)
         // ease A510 down to littleRow (1171 MHz) only when warm (state >= 1).
         const unsigned d0Limit = (state >= 1 && littleRow < gDom[0].ceiling) ? littleRow : gDom[0].ceiling;
         if (state >= 2 && gDom[0].va && gDom[0].voted >= 0) d0ThermCap = unsigned(gDom[0].voted);
+        // Never leave A510 permanently stuck at critical 729 MHz once state drops back below critical!
+        if (state < 2 && d0ThermCap < littleRow) d0ThermCap = littleRow;
         if (d0ThermCap > d0Limit) d0ThermCap = d0Limit;
         if (gBigCapped && !d1CapInit && gDom[1].va) {
             d1ThermCap = gDom[1].ceiling;
