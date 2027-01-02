@@ -87,7 +87,7 @@ while i < len(cargs):
     elif not value.startswith('-W') and value not in ('-MD', '-MP'):
         cxx.append(value)
     i += 1
-cxx += ['-mgeneral-regs-only', '-I', str(record['directory']), '-I', str(ROOT / '.cache/xnu-work/osfmk')] + suppressions
+cxx += ['-mgeneral-regs-only', '-I', str(record['directory']), '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'drivers/AppleKeyStoreState')] + suppressions
 subprocess.run(cxx, cwd=record['directory'], check=True)
 subprocess.run(['python3', str(ROOT / 'scripts/build-arm-driver.py'), 'NativeKeyStoreEvents'], cwd=ROOT, check=True)
 keystore_dir = ROOT / 'build/apple-key-store-state'

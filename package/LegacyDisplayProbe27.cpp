@@ -1012,7 +1012,7 @@ int bigStep(int ap, int off, unsigned &coolFor, unsigned &warmFor) {
 void thermThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "gts8-therm");
-    unsigned capMHz = 1574, bigMHz = 1450, x2MHz = 1500, hot = gBigFreqWanted ? 53 : 46;   // bigfreq=1: hot 53 C, critical 57 C, emergency 60 C
+    unsigned capMHz = 1574, bigMHz = 1750, x2MHz = 1850, hot = gBigFreqWanted ? 55 : 46;   // bigfreq=1: hot 55 C, critical 59 C, emergency 60 C
     PE_parse_boot_argn("cpucap", &capMHz, sizeof capMHz);
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
     PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
@@ -1050,7 +1050,7 @@ void thermThread(void *, wait_result_t)
     unsigned d0IdleTicks = 0, d1IdleTicks = 0, d2IdleTicks = 0;
     unsigned d0ThermCap = gDom[0].ceiling, d1ThermCap = 0, d2ThermCap = 0;
     bool d1CapInit = false, d2CapInit = false;
-    unsigned bigOnC = gBigFreqWanted ? 54 : 42, bigOffC = gBigFreqWanted ? 57 : 45, parkAll = 0, x2on = 1, littleMHz = 1200;
+    unsigned bigOnC = gBigFreqWanted ? 56 : 42, bigOffC = gBigFreqWanted ? 59 : 45, parkAll = 0, x2on = 1, littleMHz = 1200;
     PE_parse_boot_argn("littlecap", &littleMHz, sizeof littleMHz);
     unsigned littleRow = gDom[0].ceiling, bigUp = 0, bigDown = 0, bigWs = 1;
     PE_parse_boot_argn("bigws", &bigWs, sizeof bigWs);
@@ -1072,7 +1072,7 @@ void thermThread(void *, wait_result_t)
         if (gBigMask)
             printf("gts8-therm: big cores %llx managed: start parked (parked at boot %llx), recommended at ap <= %u C for %u s, parked at "
                    ">= %u C (or >= %u C for 10 s)%s%s\n", (unsigned long long)gBigMask,
-                   &gts8_big_parked_at_boot ? (unsigned long long)gts8_big_parked_at_boot : 0ull, bigOnC, gBigFreqWanted ? 10u : 30u, bigOffC, bigOffC - 2,
+                   &gts8_big_parked_at_boot ? (unsigned long long)gts8_big_parked_at_boot : 0ull, bigOnC, gBigFreqWanted ? 2u : 30u, bigOffC, bigOffC - 2,
                    gBigParkAll ? "; bigpark=1: always parked" : "", x2on == 1 ? "; X2 included (x2on=1)" : "; X2 stays parked");
         // XNU parked them before they started; make the governor's view and the scheduler's agree (bigboot=1 started them recommended).
         gBigOn = true;
@@ -1185,9 +1185,9 @@ void thermThread(void *, wait_result_t)
             epssVote(1, gDom[1].minRow, "critical");
             epssVote(2, gDom[2].minRow, "critical");
             EpssDomain &d0 = gDom[0];
-            if (d0.va && d0.voted >= 0 && d0.khz[d0.voted] > 729600) {
+            if (d0.va && d0.voted >= 0 && d0.khz[d0.voted] > 1056000) {
                 unsigned r = d0.minRow;
-                for (unsigned t = 0; t < d0.rows; ++t) if (!d0.turbo[t] && d0.khz[t] <= 729600 && d0.khz[t] >= d0.khz[r]) r = t;
+                for (unsigned t = 0; t < d0.rows; ++t) if (!d0.turbo[t] && d0.khz[t] <= 1056000 && d0.khz[t] >= d0.khz[r]) r = t;
                 epssVote(0, r, "critical");
             }
         } else if (state == 1 && !gBigCapped) {
@@ -1332,7 +1332,7 @@ void thermThread(void *, wait_result_t)
                 else if (bigWarmTicks >= 20 && !gBigCapped) bigApply(false, ap, "warm for 10 s");   // capped ones slow down instead
                 else if (gBigParkAll) bigApply(false, ap, "bigpark=1");
                 else if (state >= 2) bigApply(false, ap, "critical");
-            } else if (!gBigParkAll && state < 2 && bigCoolTicks >= (gBigFreqWanted ? 8u : 60u) && (!gBigFreqWanted || gBigCapped)) {
+            } else if (!gBigParkAll && state < 2 && bigCoolTicks >= (gBigFreqWanted ? 4u : 60u) && (!gBigFreqWanted || gBigCapped)) {
                 if (gBigCapped) {
                     unsigned startRow = (loadDvfs && ap < int(bigOffC - 2) * 10) ? (gDom[1].minRow + gDom[1].ceiling) / 2 : gDom[1].minRow;
                     while (startRow > gDom[1].minRow && gDom[1].turbo[startRow]) --startRow;
@@ -1345,7 +1345,7 @@ void thermThread(void *, wait_result_t)
                         epssVote(2, x2Row, "before X2 starts");
                     }
                 }
-                bigApply(true, ap, gBigFreqWanted ? "cool for 4 s" : "cool for 30 s");
+                bigApply(true, ap, gBigFreqWanted ? "cool for 2 s" : "cool for 30 s");
             }
             if (gBigOn) ++gBigOnTicks; else ++gBigOffTicks;
             // WindowServer's main thread draws every frame alone (27 ms each on an A510, v188): on the last of the big cores while they run.

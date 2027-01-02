@@ -83,3 +83,5 @@ upstream-arm64-user-ssbs-default.patch
 upstream-host-vm-stats-count-ratelimit.patch
 # Fall back to PE_builtin_boot_args in PE_parse_boot_argn/str (UniXNU-caihong).
 opd2404-builtin-boot-args.patch
+# Call sheng_boot_watchdog_policy() (and native_keystore_probe()) on macOS without XNU_BOOT_PROGRESS.
+gts8-call-watchdog-policy.patch

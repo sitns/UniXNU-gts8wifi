@@ -21,11 +21,11 @@ static const char policy_tail[]="</dict></plist>\n";
 // lite=1: background cloud/AI/Siri/telemetry/photo/location daemons that have nothing useful to do on this tablet
 // and otherwise burn multiple CPU cores and trigger Jetsam/swap storms during boot and multi-window desktop use.
 static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
+ "com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
- "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
- "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
- "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+ "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
+ "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
+ "com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
  "com.apple.analyticsd,com.apple.ReportMemoryException,com.apple.ReportCrash,"
@@ -36,7 +36,7 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.ReportMemoryException,com.apple.ReportCrash,com.apple.analyticsd,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
- "com.apple.coreduetd,com.apple.fairplayd.A2,com.apple.triald.system,com.apple.corespotlightd";
+ "com.apple.coreduetd,com.apple.triald.system,com.apple.corespotlightd";
 
 // UID 501 (first macOS admin user) LaunchAgents that live in disabled.501.plist rather than system disabled.plist.
 // Verified directly in live SM-X700 top captures (intelligenceflowd 12%, routined 11%, siriinferenced 11%, duetexpertd 7%, Siri 6%, biomesyncd 6%).
@@ -56,11 +56,12 @@ char PE_builtin_boot_args[]=
  "owner-staged-apps=1 owner-dataprotect=1 "
  "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
- " lite=1 disable-watchdogd=1 disable-jobs=com.apple.cameracaptured"
+ " lite=1 disable-watchdogd=1 disable-jobs=com.apple.cameracaptured enable-jobs=com.openssh.sshd"
  " timebase-user=1 cs-lazy=1 armcpu-edge=1 edge-pe-spill=1 boot-payload-release=1"
- " acm_fastsim=1 vm-swapin-io=1 vm_compression_limit=163840 vm_swap_high_pct=65"
+ " gpu-bundle-system=1 aks-data-identity=1 aks-keybag=1"
+ " acm_fastsim=1 vm-swapin-io=1 vm_compression_limit=655360 vm_swap_high_pct=65"
  " exec-env=iconservicesagent:CI_ENABLE_MPS=0"
- " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget"
+ " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,chronod,CalendarWidget"
 #else
  " disable-jobs=com.apple.cameracaptured"
 #endif

@@ -68,6 +68,10 @@ jobs:
             echo "applying $(basename "$patch")"
             git apply "$patch"
           done
+          git -C drivers/AppleKeyStoreState fetch -q origin 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          git -C drivers/AppleKeyStoreState checkout -q --detach 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          git update-index --cacheinfo 160000,25b0619fcd700be9e3d0289c7a6b7404a6f69df5,drivers/AppleKeyStoreState
+          git -C drivers/AppleKeyStoreState log --oneline -1
 
       - uses: actions/setup-python@v5
         with:

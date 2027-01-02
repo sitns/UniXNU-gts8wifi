@@ -418,7 +418,7 @@ run(hid_probe_command, cwd=record['directory'])
 # asks for a passcode that no keybag exists to satisfy.
 keystore_probe_obj = OUT / 'KeyStoreProbe.o'
 keystore_command = [str(packages[0].parent / 'KeyStoreProbe.cpp') if x == str(probe_source)
-                    else str(keystore_probe_obj) if x == str(probe_obj) else x for x in command]
+                    else str(keystore_probe_obj) if x == str(probe_obj) else x for x in command] + ['-I', str(ROOT / 'drivers/AppleKeyStoreState')]
 run(keystore_command, cwd=record['directory'])
 
 # The AppleKeyStore class itself. The probe above supplies the two board callbacks and the

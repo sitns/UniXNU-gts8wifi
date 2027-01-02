@@ -1,0 +1,24 @@
+Invoke sheng_boot_watchdog_policy() on macOS 27.3 even when CONFIG_XNU_BOOT_PROGRESS is off.
+
+zzz-boot-progress.patch guards the call to sheng_boot_watchdog_policy() under
+#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS. Because gts8wifi_macos_defconfig does not
+enable XNU_BOOT_PROGRESS, sheng_boot_watchdog_policy() (and its native_keystore_probe() call
+that publishes AppleKeyStore before launchd starts) was dead code on macOS, leaving
+AppleKeyStore absent from IOResources and causing secd (0xe00002bc), akd (AKSError=-536870212),
+and NotificationCenter widgets (Keybag locked: ClassC exceeds ClassD) to fail.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9340,6 +9340,12 @@ load_init_program(proc_t p)
+ 	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
+ 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+ 	boot_progress_stage("temporary watchdog launch policy ready");
++#else
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	extern int sheng_boot_watchdog_policy(void *, uint64_t);
++	int policy_error = sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
++	if (policy_error) printf("gts8 watchdog launch policy returned: %d\n", policy_error);
++#endif
+ #endif
+ #endif
+ #if CONFIG_MEMORYSTATUS
