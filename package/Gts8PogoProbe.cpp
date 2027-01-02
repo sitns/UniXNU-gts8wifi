@@ -32,6 +32,8 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "SmmuBypass.h"
+#include "QcomRpmh.h"
+#include "Gts8Spmi.h"
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -591,6 +593,9 @@ volatile uint32_t gts8_pogo_stats[16];
 namespace {
 
 constexpr uint64_t kGcc = 0x00100000, kTlmm = 0x0f100000, kSe = 0x0088c000, kSmmu = 0x15000000;
+constexpr uint64_t kSpmiCore = 0x0c400000, kSpmiObs = 0x0c440000, kRsc = 0x17a20000, kCmdDb = 0x80860000;
+constexpr uint32_t kCmdDbSize = 0x20000;
+constexpr unsigned kTcs = 2; // shared with Gts8UsbHost after its early boot completes (guarded by idle check + gts8_spmi_lock)
 constexpr uint16_t kQupSid = 0x483; // qupv3_2_geni_se@8c0000 (shared with BT SE5)
 
 // GCC Wrapper 2 SE3 (qupv3_se18_i2c, gcc-sm8450.c)
@@ -599,6 +604,7 @@ constexpr uint32_t kVoteCore = 1u << 0, kVoteSAhb = 1u << 1, kVoteMAhb = 1u << 2
 constexpr uint32_t kCbcrS3 = 0x2e3a8, kRcgS3 = 0x2e3b0;
 
 // TLMM pins (verified from stock SM-X700 dtbo.img[4] & vendor_boot.img)
+constexpr unsigned kPinOvpPwr = 11, kPinOvpSig = 14;
 constexpr unsigned kPinConn = 59, kPinSda = 68, kPinScl = 69, kPinVddo = 70, kPinAttn = 71, kPinNrst = 97, kPinSwclk = 99;
 
 // GENI I2C registers (identical to Gts8Audio.cpp & Gts8TouchProbe.cpp)
@@ -614,11 +620,16 @@ constexpr uint32_t DMA_TX_PTR_L = 0xc30, DMA_TX_PTR_H = 0xc34, DMA_TX_ATTR = 0xc
 // M_IRQ error bits: timeout (23), overrun/illegal/cancel/abort (1,2,3,5), I2C NACK/BUS_PROTO/ARB_LOST (10,11,12).
 constexpr uint32_t kErrBits = (1u << 23) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 10) | (1u << 11) | (1u << 12);
 
-vm_offset_t gGcc, gSe, gPinConn, gPinSda, gPinScl, gPinVddo, gPinAttn, gPinNrst, gPinSwclk;
+vm_offset_t gGcc, gSe, gPinConn, gPinSda, gPinScl, gPinVddo, gPinAttn, gPinNrst, gPinSwclk, gPinOvpPwr, gPinOvpSig;
 uint8_t *gDmaVirt;
 uint64_t gDmaPhys;
 unsigned gClkLevel;
 unsigned gDebug;
+uint32_t gDfsCfg0, gRcgCfg;
+
+char gBootDiag[256];
+char gRailDiag[256];
+char gScanDiag[256];
 
 void (*gKbdSinkFn)(void *, uint64_t, uint32_t);
 void *gKbdSinkCtx;
@@ -654,8 +665,128 @@ void cacheRange(void *p, size_t len, bool invalidate) {
 uint32_t smmuRd(void *ctx, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(ctx), o); }
 void smmuWr(void *ctx, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t>(ctx), o, v); }
 
-void seGeniInit100k() {
-  // Abort any stale master command left active by UEFI or a prior fault before forcing defaults.
+// ---- PMIC SPMI observer & RPMh active vote (for stock DTBO[4] boot-on/always-on ldoc8 & ldoc12) ----
+int spmiApid(vm_offset_t core, uint8_t sid, uint8_t periph) {
+  const uint32_t count = rd(core, 4) & 0x7ffu;
+  for (uint32_t apid = 0; apid < count && 0x2000u + 4u * apid < 0x3000u; ++apid) {
+    if (((rd(core, 0x2000u + 4u * apid) >> 8) & 0xfffu) == ((uint32_t(sid) << 8) | periph)) return int(apid);
+  }
+  return -1;
+}
+
+int spmiReadUnlocked(vm_offset_t obs, int apid, uint8_t reg) {
+  if (apid < 0 || 0x20u * unsigned(apid) >= 0x8000u) return -1;
+  const vm_offset_t ch = obs + 0x20u * unsigned(apid);
+  wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
+  uint32_t st = 0;
+  for (unsigned i = 0; i < 1000; ++i) {
+    st = rd(ch, 0x08);
+    if (st & 1u) break;
+    IODelay(1);
+  }
+  if (!(st & 1u) || (st & 0xeu)) return -1;
+  return int(rd(ch, 0x18) & 0xffu);
+}
+
+bool readLdoState(vm_offset_t core, vm_offset_t obs, uint8_t sid, unsigned ldoNum, uint32_t *mvOut) {
+  const int apid = spmiApid(core, sid, uint8_t(0x40u + (ldoNum - 1u)));
+  if (apid < 0) { if (mvOut) *mvOut = 0; return false; }
+  const Gts8SpmiGuard guard;
+  const int st = spmiReadUnlocked(obs, apid, 0x08);
+  const int en = spmiReadUnlocked(obs, apid, 0x46);
+  const int lsb = spmiReadUnlocked(obs, apid, 0x40);
+  const int msb = spmiReadUnlocked(obs, apid, 0x41);
+  if (mvOut) *mvOut = (lsb >= 0 && msb >= 0) ? (uint32_t(lsb & 0xff) | (uint32_t(msb & 0xff) << 8)) : 0u;
+  return (en >= 0 && (en & 0x80)) || (st >= 0 && (st & 0x80));
+}
+
+bool rpmhVoteRail(const char *rpmhName, uint32_t mv) {
+  uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+  const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize);
+  const vm_offset_t rsc = ml_io_map(kRsc, 0x10000);
+  bool ok = false;
+  if (db && dbw && rsc) {
+    for (uint32_t i = 0; i < kCmdDbSize; i += 4) {
+      const uint32_t w = rd(dbw, i);
+      memcpy(db + i, &w, 4);
+    }
+    QcomRpmhResource res = {};
+    if (qcom_cmd_db_find(db, kCmdDbSize, rpmhName, &res) == QcomRpmhOk) {
+      const QcomRscLayout layout = qcom_rsc_layout(rd(rsc, 0));
+      const uint32_t base = 0xd00u + layout.tcs_stride * kTcs;
+      // Wait for TCS 2 idle (shared with early Gts8UsbHost boot only)
+      bool idle = false;
+      for (unsigned w = 0; w < 200; ++w) {
+        if (rd(rsc, base + layout.status) & 1u) { idle = true; break; }
+        IOSleep(2);
+      }
+      if (idle) {
+        const Gts8SpmiGuard guard;
+        const uint32_t addrs[3] = {res.address + 8u, res.address, res.address + 4u};
+        const uint32_t vals[3] = {7u, mv, 1u}; // HPM mode, voltage mV, enable
+        unsigned sentOk = 0;
+        for (unsigned c = 0; c < 3; ++c) {
+          QcomRpmhWrite writes[16];
+          const unsigned n = qcom_rpmh_active_request(&layout, kTcs, &addrs[c], &vals[c], 1, writes, 16);
+          for (unsigned i = 0; i < n; ++i) wr(rsc, 0xd00u + writes[i].offset, writes[i].value);
+          bool done = false;
+          for (unsigned ms = 0; ms < 20; ++ms) {
+            IOSleep(1);
+            if (rd(rsc, base + layout.status) & 1u) { done = true; break; }
+          }
+          const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16);
+          for (unsigned i = 0; i < m; ++i) wr(rsc, 0xd00u + writes[i].offset, writes[i].value);
+          if (done) ++sentOk;
+        }
+        ok = (sentOk == 3);
+      }
+    }
+  }
+  if (db) IOFreeData(db, kCmdDbSize);
+  return ok;
+}
+
+void checkAndVoteBootRails() {
+  const vm_offset_t core = ml_io_map(kSpmiCore, 0x3000);
+  const vm_offset_t obs = ml_io_map(kSpmiObs, 0x8000);
+  if (!core || !obs || rd(core, 0) < 0x70000000u) {
+    snprintf(gRailDiag, sizeof(gRailDiag), "spmi=unavail");
+    return;
+  }
+  uint32_t maskB = 0, maskC = 0;
+  uint32_t mvC8 = 0, mvC11 = 0, mvC12 = 0, mvC13 = 0;
+  for (unsigned n = 1; n <= 12; ++n) {
+    if (readLdoState(core, obs, 1, n, nullptr)) maskB |= (1u << n);
+  }
+  for (unsigned n = 1; n <= 13; ++n) {
+    uint32_t mv = 0;
+    if (readLdoState(core, obs, 2, n, &mv)) maskC |= (1u << n);
+    if (n == 8) mvC8 = mv;
+    else if (n == 11) mvC11 = mv;
+    else if (n == 12) mvC12 = mv;
+    else if (n == 13) mvC13 = mv;
+  }
+  bool voted8 = false, voted12 = false;
+  // Stock SM-X700 DTBO[4] explicitly sets pm8350c_l8 (1.8V) regulator-boot-on & pm8350c_l12 (1.8V) regulator-always-on.
+  if (!(maskC & (1u << 8))) voted8 = rpmhVoteRail("ldoc8", 1800);
+  if (!(maskC & (1u << 12))) voted12 = rpmhVoteRail("ldoc12", 1800);
+  if (voted8 || voted12) {
+    IOSleep(15);
+    uint32_t mv8After = 0, mv12After = 0;
+    const bool on8 = readLdoState(core, obs, 2, 8, &mv8After);
+    const bool on12 = readLdoState(core, obs, 2, 12, &mv12After);
+    if (on8) maskC |= (1u << 8);
+    if (on12) maskC |= (1u << 12);
+    mvC8 = mv8After;
+    mvC12 = mv12After;
+  }
+  snprintf(gRailDiag, sizeof(gRailDiag),
+           "ldoB=%04x ldoC=%04x C8=%umV(v%u) C11=%umV C12=%umV(v%u) C13=%umV",
+           maskB, maskC, mvC8, voted8 ? 1u : 0u, mvC11, mvC12, voted12 ? 1u : 0u, mvC13);
+  IOLog("gts8-pogo: rails %s\n", gRailDiag);
+}
+
+void seGeniInit(bool fast400k = false) {
   if (rd(gSe, GENI_STATUS) & 1u) {
     wr(gSe, M_CMD_CTRL, 1u << 1); // M_GENI_CMD_ABORT
     for (unsigned i = 0; i < 500 && !(rd(gSe, M_IRQ_STATUS) & (1u << 5)); ++i) IODelay(10);
@@ -675,10 +806,16 @@ void seGeniInit100k() {
   wr(gSe, TX_PACK0, 0x0007F8FEu); wr(gSe, TX_PACK1, 0x000FFEFEu);
   wr(gSe, RX_PACK0, 0x0007F8FEu); wr(gSe, RX_PACK1, 0x000FFEFEu); wr(gSe, BYTE_GRAN, 0);
   wr(gSe, DMA_MODE, 1u);
-  // 100 kHz from 19.2 MHz TCXO (div=7, t_high=10, t_low=12, t_cycle=26; matches verified Gts8Audio SE4 settings).
   wr(gSe, CLK_SEL, gClkLevel);
-  wr(gSe, M_CLK_CFG, (7u << 4) | 1u);
-  wr(gSe, SCL_CNT, (10u << 20) | (12u << 10) | 26u);
+  if (fast400k) {
+    // 400 kHz from 19.2 MHz TCXO (matches verified Gts8TouchProbe SE0)
+    wr(gSe, M_CLK_CFG, (2u << 4) | 1u);
+    wr(gSe, SCL_CNT, (5u << 20) | (11u << 10) | 22u);
+  } else {
+    // 100 kHz from 19.2 MHz TCXO (matches verified Gts8Audio SE4)
+    wr(gSe, M_CLK_CFG, (7u << 4) | 1u);
+    wr(gSe, SCL_CNT, (10u << 20) | (12u << 10) | 26u);
+  }
 }
 
 inline bool xferGood(uint32_t st) { return (st & 1u) && !(st & kErrBits); }
@@ -707,13 +844,13 @@ uint32_t waitXfer(uint32_t dmaStat, uint32_t dmaClr) {
   return (m & 0x00ffffffu) | (d << 24);
 }
 
-bool pogoI2cWriteOnce(const uint8_t *tx, unsigned len, uint32_t *statusOut) {
+bool i2cWriteAddrOnce(uint8_t addr, const uint8_t *tx, unsigned len, uint32_t *statusOut) {
   if (!len || len > 512) return false;
   memcpy(gDmaVirt, tx, len);
   cacheRange(gDmaVirt, len, false);
   wr(gSe, M_IRQ_CLEAR, 0xffffffffu); wr(gSe, DMA_TX_CLR, 0xffffffffu);
   wr(gSe, I2C_TX_LEN, len);
-  wr(gSe, M_CMD0, (1u << 27) | (uint32_t(gts8_pogo::kI2cAddr) << 9));
+  wr(gSe, M_CMD0, (1u << 27) | (uint32_t(addr) << 9));
   wr(gSe, DMA_TX_EN_SET, 7u);
   wr(gSe, DMA_TX_PTR_L, uint32_t(gDmaPhys)); wr(gSe, DMA_TX_PTR_H, uint32_t(gDmaPhys >> 32));
   wr(gSe, DMA_TX_ATTR, 1u); wr(gSe, DMA_TX_LEN, len);
@@ -722,11 +859,28 @@ bool pogoI2cWriteOnce(const uint8_t *tx, unsigned len, uint32_t *statusOut) {
   return xferGood(st);
 }
 
-// Separate STOP-terminated I2C write with 3x retry (1 ms backoff, matching Samsung stm32_pogo_i2c.c).
+bool i2cReadAddrOnce(uint8_t addr, uint8_t *rx, unsigned len, uint32_t *statusOut) {
+  if (!len || len > 512) return false;
+  uint8_t *buf = gDmaVirt + 2048;
+  memset(buf, 0xee, len);
+  cacheRange(buf, len, true);
+  wr(gSe, M_IRQ_CLEAR, 0xffffffffu); wr(gSe, DMA_RX_CLR, 0xffffffffu);
+  wr(gSe, I2C_RX_LEN, len);
+  wr(gSe, M_CMD0, (2u << 27) | (uint32_t(addr) << 9));
+  wr(gSe, DMA_RX_EN_SET, 7u);
+  wr(gSe, DMA_RX_PTR_L, uint32_t(gDmaPhys + 2048)); wr(gSe, DMA_RX_PTR_H, uint32_t((gDmaPhys + 2048) >> 32));
+  wr(gSe, DMA_RX_ATTR, 0); wr(gSe, DMA_RX_LEN, len);
+  const uint32_t st = waitXfer(DMA_RX_STAT, DMA_RX_CLR);
+  cacheRange(buf, len, true);
+  memcpy(rx, buf, len);
+  if (statusOut) *statusOut = st;
+  return xferGood(st);
+}
+
 bool pogoI2cWrite(const uint8_t *tx, unsigned len, uint32_t *statusOut = nullptr) {
   uint32_t st = 0;
   for (unsigned attempt = 0; attempt < 3; ++attempt) {
-    if (pogoI2cWriteOnce(tx, len, &st)) {
+    if (i2cWriteAddrOnce(gts8_pogo::kI2cAddr, tx, len, &st)) {
       if (statusOut) *statusOut = st;
       return true;
     }
@@ -738,29 +892,10 @@ bool pogoI2cWrite(const uint8_t *tx, unsigned len, uint32_t *statusOut = nullptr
   return false;
 }
 
-bool pogoI2cReadOnce(uint8_t *rx, unsigned len, uint32_t *statusOut) {
-  if (!len || len > 512) return false;
-  uint8_t *buf = gDmaVirt + 2048;
-  memset(buf, 0xee, len);
-  cacheRange(buf, len, true);
-  wr(gSe, M_IRQ_CLEAR, 0xffffffffu); wr(gSe, DMA_RX_CLR, 0xffffffffu);
-  wr(gSe, I2C_RX_LEN, len);
-  wr(gSe, M_CMD0, (2u << 27) | (uint32_t(gts8_pogo::kI2cAddr) << 9));
-  wr(gSe, DMA_RX_EN_SET, 7u);
-  wr(gSe, DMA_RX_PTR_L, uint32_t(gDmaPhys + 2048)); wr(gSe, DMA_RX_PTR_H, uint32_t((gDmaPhys + 2048) >> 32));
-  wr(gSe, DMA_RX_ATTR, 0); wr(gSe, DMA_RX_LEN, len);
-  const uint32_t st = waitXfer(DMA_RX_STAT, DMA_RX_CLR);
-  cacheRange(buf, len, true);
-  memcpy(rx, buf, len);
-  if (statusOut) *statusOut = st;
-  return xferGood(st);
-}
-
-// Separate STOP-terminated I2C read with 3x retry (10 ms backoff, matching Samsung stm32_pogo_i2c.c).
 bool pogoI2cRead(uint8_t *rx, unsigned len, uint32_t *statusOut = nullptr) {
   uint32_t st = 0;
   for (unsigned attempt = 0; attempt < 3; ++attempt) {
-    if (pogoI2cReadOnce(rx, len, &st)) {
+    if (i2cReadAddrOnce(gts8_pogo::kI2cAddr, rx, len, &st)) {
       if (statusOut) *statusOut = st;
       return true;
     }
@@ -803,6 +938,41 @@ int pogoRegRead(uint8_t epId, uint8_t reg, uint8_t *out, uint16_t maxLen) {
   return int(copy);
 }
 
+void runSe18BusScan() {
+  uint8_t dummy = 0;
+  uint32_t st2aW = 0, st2aR = 0, st51W = 0, st51R = 0, st400 = 0;
+  const uint8_t probeByte = 0x79; // STM32 ROM sync byte (harmless on 0x51, NACKed if no boot)
+  const uint8_t hdr2a[3] = {0x04, 0x00, 0x01};
+  i2cWriteAddrOnce(0x2a, hdr2a, 3, &st2aW);
+  i2cReadAddrOnce(0x2a, &dummy, 1, &st2aR);
+  i2cWriteAddrOnce(0x51, &probeByte, 1, &st51W);
+  i2cReadAddrOnce(0x51, &dummy, 1, &st51R);
+
+  char hits[96] = "none";
+  unsigned pos = 0;
+  unsigned nHits = 0;
+  for (uint8_t addr = 0x08; addr <= 0x77; ++addr) {
+    uint32_t st = 0;
+    uint8_t b = 0;
+    if (i2cReadAddrOnce(addr, &b, 1, &st)) {
+      if (nHits == 0) pos = 0;
+      if (pos + 6 < sizeof(hits)) {
+        pos += unsigned(snprintf(hits + pos, sizeof(hits) - pos, "%s%02x", nHits ? "," : "", addr));
+      }
+      ++nHits;
+    }
+  }
+  // Also test 400 kHz once on 0x2a
+  seGeniInit(true);
+  i2cWriteAddrOnce(0x2a, hdr2a, 3, &st400);
+  seGeniInit(false);
+
+  snprintf(gScanDiag, sizeof(gScanDiag),
+           "scan(%u)=[%s] 2aW=%08x 2aR=%08x 51W=%08x 51R=%08x 400k=%08x",
+           nHits, hits, st2aW, st2aR, st51W, st51R, st400);
+  IOLog("gts8-pogo: bus %s\n", gScanDiag);
+}
+
 void hidEmitCb(void *, const uint8_t *rep, size_t len) {
   if (!len || len > 9) return;
   const bool isMouse = (rep[0] == 3u);
@@ -819,56 +989,56 @@ void sleepMsCb(void *, uint32_t ms) { IOSleep(ms); }
 
 gts8_pogo::PogoState gState;
 
-void powerCycleMcuRecovery() {
-  // Only used during I2C fault recovery: clean VDDO drop with NRST=0, then bring VDDO=1 and release NRST.
+void vddoCleanCycle() {
+  // Matches Samsung stm32_keyboard_stop -> stm32_keyboard_start (VDDO off 100ms -> on 150ms, NRST stays HIGH, SWCLK LOW).
   pinOut(gPinSwclk, false);
-  pinOut(gPinNrst, false);
   pinOut(gPinVddo, false);
-  IOSleep(50);
-  pinOut(gPinVddo, true);
-  IOSleep(15);
+  IOSleep(100);
   pinOut(gPinNrst, true);
-  IOSleep(80);
+  pinOut(gPinVddo, true);
+  IOSleep(150);
 }
 
 void mcuResetPulse() {
-  // Keep VDDO (GPIO70) HIGH: stm32@2a is the tablet mainboard's internal POGO bridge MCU.
+  // Matches Samsung stm32_power_reset(): NRST low 3ms -> high 100ms with VDDO=1, SWCLK=0.
   pinOut(gPinSwclk, false);
   pinOut(gPinVddo, true);
   pinOut(gPinNrst, false);
-  IOSleep(10);
+  IOSleep(5);
   pinOut(gPinNrst, true);
-  IOSleep(80);
+  IOSleep(100);
 }
 
-bool runHandshake() {
-  uint8_t ver[8] = {}, modeBuf[4] = {}, crc[8] = {}, tcVer[8] = {}, tcCrc[4] = {}, tcRes[8] = {};
-  int n = pogoRegRead(gts8_pogo::kEpMcu, gts8_pogo::kCmdCheckVersion, ver, sizeof(ver));
-  if (n < 4) {
-    const uint32_t fails = gts8_pogo_stats[6] + 1u;
-    gts8_pogo_stats[6] = fails;
-    gts8_pogo_stats[15] = 0x80000000u | uint32_t(-n & 0xff);
-    if (gDebug || fails <= 5 || (fails % 20) == 0) {
+bool runHandshake(bool quiet = false) {
+  uint8_t ver[4] = {};
+  const int vrc = pogoRegRead(gts8_pogo::kEpMcu, gts8_pogo::kCmdCheckVersion, ver, 4);
+  if (vrc < 4) {
+    gts8_pogo_stats[6] = gts8_pogo_stats[6] + 1u;
+    gts8_pogo_stats[15] = 0x80000000u | uint32_t(-vrc & 0xff);
+    if (!quiet || gDebug) {
       IOLog("gts8-pogo: CHECK_VERSION failed (%d, fail #%u, last_i2c=%08x, conn=%u attn=%u)\n",
-            n, fails, gts8_pogo_stats[9], pinRead(gPinConn) ? 1u : 0u, pinRead(gPinAttn) ? 1u : 0u);
+            vrc, gts8_pogo_stats[6], gts8_pogo_stats[9], pinRead(gPinConn) ? 1u : 0u, pinRead(gPinAttn) ? 1u : 0u);
     }
     return false;
   }
   const uint8_t hwRev = ver[0];
   const uint8_t modelRaw = ver[1];
-  const uint8_t fwMin = ver[2], fwMaj = ver[3];
-  gState.modelId = (modelRaw <= 2) ? modelRaw : 0;
+  const uint8_t fwMin = ver[2];
+  const uint8_t fwMaj = ver[3];
+  gState.modelId = (modelRaw == 1 || modelRaw == 2) ? modelRaw : 0;
   gts8_pogo_stats[15] = uint32_t(hwRev) | (uint32_t(modelRaw) << 8) | (uint32_t(fwMin) << 16) | (uint32_t(fwMaj) << 24);
 
-  IOSleep(10);
   uint8_t mode = 0;
-  n = pogoRegRead(gts8_pogo::kEpMcu, gts8_pogo::kCmdGetMode, modeBuf, sizeof(modeBuf));
-  if (n >= 1) mode = modeBuf[0];
-  if (mode != gts8_pogo::kModeApp && mode != gts8_pogo::kModeException) {
-    (void)pogoRegWrite(gts8_pogo::kEpMcu, gts8_pogo::kCmdAbort);
+  if (pogoRegRead(gts8_pogo::kEpMcu, gts8_pogo::kCmdGetMode, &mode, 1) == 1 && mode != gts8_pogo::kModeApp) {
+    IOLog("gts8-pogo: MCU mode=%u (!= APP), sending CMD_ABORT (0x17) + CMD_GO (0x16)\n", mode);
+    pogoRegWrite(gts8_pogo::kEpMcu, gts8_pogo::kCmdAbort);
+    IOSleep(50);
+    pogoRegWrite(gts8_pogo::kEpMcu, 0x16u);
+    IOSleep(300);
+    pogoRegRead(gts8_pogo::kEpMcu, gts8_pogo::kCmdGetMode, &mode, 1);
   }
-  IOSleep(200);
 
+  uint8_t crc[4] = {}, tcVer[6] = {}, tcCrc[2] = {}, tcRes[4] = {};
   uint32_t crc32 = 0;
   uint16_t tcMaj = 0, tcMin = 0, tcCrc16 = 0;
   if (mode != gts8_pogo::kModeException) {
@@ -967,61 +1137,33 @@ void pogoThread(void *, wait_result_t) {
   gState.sleepMs = sleepMsCb;
   gState.cbCtx = nullptr;
 
+  // Let early USB boot finish its TCS 2 vote, then inspect PMIC LDOs & vote stock DTBO[4] boot-on ldoc8/ldoc12 if OFF.
+  IOSleep(3000);
+  checkAndVoteBootRails();
+
+  // Keep SWCLK=0, NRST=1, VDDO=1 (matches DTBO[4] default pinctrl; do NOT pulse NRST before first handshake).
+  pinOut(gPinSwclk, false);
+  pinOut(gPinNrst, true);
+  pinOut(gPinVddo, true);
+  IOSleep(120);
+
   bool attached = false;
   bool handshaked = false;
-  bool connIgnore = false; // auto-set if STM32 answers I2C even while GPIO59 reads 0
+  bool scannedOnce = false;
   uint64_t detachStartMs = 0;
   uint64_t lastEventMs = 0;
   uint64_t lastHsRetryMs = 0;
+  uint64_t lastSummaryMs = 0;
   unsigned i2cErrors = 0;
   unsigned hsRetries = 0;
 
-  // Power ON internal STM32 bridge MCU (GPIO70=HIGH, matches stock DTBO ldo_gpio4 output-high) and pulse NRST cleanly once.
-  // VDDO MUST stay HIGH even while no keyboard is snapped on, because the internal STM32 itself drives GPIO59 (conn) and GPIO71 (attn).
-  mcuResetPulse();
-  IOSleep(100);
-  const bool initConn = pinRead(gPinConn);
-  const bool initAttn = pinRead(gPinAttn);
-  IOLog("gts8-pogo: post-POR state conn=%u attn=%u vddo=%u nrst=%u\n",
-        initConn ? 1u : 0u, initAttn ? 1u : 0u, pinRead(gPinVddo) ? 1u : 0u, pinRead(gPinNrst) ? 1u : 0u);
-
-  // Startup probe: always attempt handshake once after POR even if conn==0 so we immediately see STM32 presence & handle any conn polarity.
-  if (initConn || !initAttn) {
-    attached = true;
-  }
-  if (runHandshake()) {
-    attached = true;
-    handshaked = true;
-    if (!pinRead(gPinConn)) {
-      connIgnore = true;
-      IOLog("gts8-pogo: STM32 responded with GPIO59=0; polling ATTN directly\n");
-    }
-    lastEventMs = nowMs();
-  }
-  IOLog("gts8-pogo: startup probe done: conn=%u attn=%u attached=%u hs=%u ver=%08x last_i2c=%08x\n",
-        pinRead(gPinConn) ? 1u : 0u, pinRead(gPinAttn) ? 1u : 0u, attached ? 1u : 0u, handshaked ? 1u : 0u,
-        gts8_pogo_stats[15], gts8_pogo_stats[9]);
-  lastHsRetryMs = nowMs();
-
   for (;;) {
-    const bool connRaw = pinRead(gPinConn);
-    if (connRaw && connIgnore) connIgnore = false; // GPIO59 came alive -> resume normal attach/detach tracking
-    const bool conn = connIgnore ? true : connRaw;
-    updateLiveStats(attached, handshaked, connRaw);
+    const bool conn = pinRead(gPinConn);
+    updateLiveStats(attached, handshaked, conn);
 
     if (!attached) {
       if (!conn) {
-        // Even while detached, if ATTN goes LOW (STM32 signalling keyboard event), wake up and handshake!
-        if (!pinRead(gPinAttn)) {
-          IOLog("gts8-pogo: ATTN low while conn=0, probing STM32\n");
-          attached = true;
-          connIgnore = true;
-          handshaked = false;
-          lastEventMs = nowMs();
-          lastHsRetryMs = lastEventMs;
-          continue;
-        }
-        IOSleep(30);
+        IOSleep(40);
         continue;
       }
       attached = true;
@@ -1031,21 +1173,37 @@ void pogoThread(void *, wait_result_t) {
       hsRetries = 0;
       gState.hallClosed = false;
       gState.touchpadEnabled = true;
-      IOLog("gts8-pogo: keyboard attached (GPIO59=1, attn=%u), starting handshake\n", pinRead(gPinAttn) ? 1u : 0u);
+      IOLog("gts8-pogo: keyboard attached (GPIO59=1, attn=%u), waiting for ATTN or handshake\n",
+            pinRead(gPinAttn) ? 1u : 0u);
       lastEventMs = nowMs();
       lastHsRetryMs = lastEventMs;
 
+      // Wait up to 600 ms for STM32 to pull ATTN LOW (exact Samsung stm32_pogo_i2c.c flow)
       for (unsigned w = 0; w < 300; ++w) {
-        if (!connIgnore && !pinRead(gPinConn)) break;
+        if (!pinRead(gPinConn)) break;
         if (!pinRead(gPinAttn)) {
           if (pollOneEvent(handshaked) > 0) lastEventMs = nowMs();
           if (handshaked) break;
         }
         IOSleep(2);
       }
-      if (!handshaked && (connIgnore || pinRead(gPinConn))) {
-        IOLog("gts8-pogo: no ATTN handshake within 600 ms (attn=%u), trying direct handshake\n", pinRead(gPinAttn) ? 1u : 0u);
-        handshaked = runHandshake();
+      if (!handshaked && pinRead(gPinConn)) {
+        handshaked = runHandshake(false);
+        if (!handshaked && !scannedOnce) {
+          scannedOnce = true;
+          runSe18BusScan();
+          // Try Samsung clean VDDO cycle (without NRST low) then retry once
+          vddoCleanCycle();
+          for (unsigned w = 0; w < 150 && !handshaked && pinRead(gPinConn); ++w) {
+            if (!pinRead(gPinAttn)) pollOneEvent(handshaked);
+            IOSleep(2);
+          }
+          if (!handshaked) handshaked = runHandshake(false);
+          if (!handshaked) {
+            mcuResetPulse();
+            handshaked = runHandshake(false);
+          }
+        }
         lastHsRetryMs = nowMs();
       }
       updateLiveStats(attached, handshaked, pinRead(gPinConn));
@@ -1063,6 +1221,7 @@ void pogoThread(void *, wait_result_t) {
         handshaked = false;
         detachStartMs = 0;
         hsRetries = 0;
+        scannedOnce = false; // allow fresh scan on next physical reattach
         updateLiveStats(false, false, false);
         continue;
       }
@@ -1072,42 +1231,59 @@ void pogoThread(void *, wait_result_t) {
       detachStartMs = 0;
     }
 
-    // Never deadlock in !handshaked when ATTN stays high: retry direct handshake every 250 ms,
-    // and power-cycle + reinit SE18 after 5 consecutive failures.
     if (!handshaked) {
       const uint64_t now = nowMs();
       if (!pinRead(gPinAttn)) {
         const int rc = pollOneEvent(handshaked);
         if (rc > 0) { lastEventMs = now; hsRetries = 0; }
-      } else if (now - lastHsRetryMs >= 250) {
-        lastHsRetryMs = now;
-        if (runHandshake()) {
-          handshaked = true;
-          hsRetries = 0;
-          lastEventMs = now;
-        } else if (++hsRetries >= 5) {
-          hsRetries = 0;
-          IOLog("gts8-pogo: 5 handshake retries failed, reinitializing SE18 + power-cycling STM32\n");
-          seGeniInit100k();
-          powerCycleMcuRecovery();
-          lastHsRetryMs = nowMs();
+      } else {
+        // Clean backoff: 500ms for first 3 tries, 2s for tries 4..6, then 5s (zero dmesg spam!)
+        const uint64_t interval = hsRetries < 3 ? 500ull : (hsRetries < 6 ? 2000ull : 5000ull);
+        if (now - lastHsRetryMs >= interval) {
+          lastHsRetryMs = now;
+          const bool quiet = (hsRetries >= 3);
+          if (runHandshake(quiet)) {
+            handshaked = true;
+            hsRetries = 0;
+            lastEventMs = now;
+          } else {
+            ++hsRetries;
+            if (hsRetries == 3) {
+              seGeniInit(false);
+              vddoCleanCycle();
+            } else if (hsRetries == 6) {
+              seGeniInit(false);
+              mcuResetPulse();
+            }
+          }
         }
       }
-      IOSleep(10);
+      // Periodic compact diagnostic snapshot every 20 s while not handshaked (never lost from dmesg!)
+      if (!handshaked && (!lastSummaryMs || now - lastSummaryMs >= 20000ull)) {
+        lastSummaryMs = now;
+        IOLog("gts8-pogo: diag [%s] | [%s] | [%s] | live conn=%u attn=%u ovp=%u/%u fails=%u last=%08x\n",
+              gBootDiag, gRailDiag, gScanDiag[0] ? gScanDiag : "no-scan",
+              pinRead(gPinConn) ? 1u : 0u, pinRead(gPinAttn) ? 1u : 0u,
+              gPinOvpPwr ? (pinRead(gPinOvpPwr) ? 1u : 0u) : 9u,
+              gPinOvpSig ? (pinRead(gPinOvpSig) ? 1u : 0u) : 9u,
+              gts8_pogo_stats[6], gts8_pogo_stats[9]);
+      }
+      IOSleep(20);
       continue;
     }
 
     bool didWork = false;
-    for (unsigned burst = 0; burst < 16 && !pinRead(gPinAttn) && (connIgnore || pinRead(gPinConn)); ++burst) {
+    for (unsigned burst = 0; burst < 16 && !pinRead(gPinAttn) && pinRead(gPinConn); ++burst) {
       const int rc = pollOneEvent(handshaked);
       if (rc < 0) {
         if (++i2cErrors >= 5) {
           IOLog("gts8-pogo: %u consecutive I2C errors, reinitializing SE18 + pulsing NRST\n", i2cErrors);
           i2cErrors = 0;
           gState.releaseAll();
-          seGeniInit100k();
+          seGeniInit(false);
           mcuResetPulse();
           handshaked = false;
+          hsRetries = 0;
           lastHsRetryMs = nowMs();
         }
         break;
@@ -1119,7 +1295,7 @@ void pogoThread(void *, wait_result_t) {
 
     if (!didWork) {
       const uint64_t idleMs = nowMs() - lastEventMs;
-      IOSleep(idleMs < 500 ? 2 : 20);
+      IOSleep(idleMs < 500ull ? 2u : 8u);
     }
   }
 }
@@ -1151,13 +1327,15 @@ extern "C" bool gts8_pogo_start(void) {
 
   gGcc = ml_io_map(kGcc, 0x80000);
   gSe = ml_io_map(kSe, 0x4000);
-  gPinConn  = ml_io_map(kTlmm + kPinConn  * 0x1000, 0x1000);
-  gPinSda   = ml_io_map(kTlmm + kPinSda   * 0x1000, 0x1000);
-  gPinScl   = ml_io_map(kTlmm + kPinScl   * 0x1000, 0x1000);
-  gPinVddo  = ml_io_map(kTlmm + kPinVddo  * 0x1000, 0x1000);
-  gPinAttn  = ml_io_map(kTlmm + kPinAttn  * 0x1000, 0x1000);
-  gPinNrst  = ml_io_map(kTlmm + kPinNrst  * 0x1000, 0x1000);
-  gPinSwclk = ml_io_map(kTlmm + kPinSwclk * 0x1000, 0x1000);
+  gPinConn   = ml_io_map(kTlmm + kPinConn   * 0x1000, 0x1000);
+  gPinSda    = ml_io_map(kTlmm + kPinSda    * 0x1000, 0x1000);
+  gPinScl    = ml_io_map(kTlmm + kPinScl    * 0x1000, 0x1000);
+  gPinVddo   = ml_io_map(kTlmm + kPinVddo   * 0x1000, 0x1000);
+  gPinAttn   = ml_io_map(kTlmm + kPinAttn   * 0x1000, 0x1000);
+  gPinNrst   = ml_io_map(kTlmm + kPinNrst   * 0x1000, 0x1000);
+  gPinSwclk  = ml_io_map(kTlmm + kPinSwclk  * 0x1000, 0x1000);
+  gPinOvpPwr = ml_io_map(kTlmm + kPinOvpPwr * 0x1000, 0x1000);
+  gPinOvpSig = ml_io_map(kTlmm + kPinOvpSig * 0x1000, 0x1000);
   if (!gGcc || !gSe || !gPinConn || !gPinSda || !gPinScl || !gPinVddo || !gPinAttn || !gPinNrst || !gPinSwclk) {
     IOLog("gts8-pogo: MMIO map failed\n");
     gts8_pogo_stats[0] = 0x80000001u;
@@ -1176,10 +1354,10 @@ extern "C" bool gts8_pogo_start(void) {
     return false;
   }
 
-  // Serial clock: with DFS enabled (CMD_DFSR bit 0), select the 19.2 MHz XO level via CLK_SEL (same proven logic as Gts8Audio SE4).
-  // Without DFS, switch CFG_RCGR to XO while preserving HW_CLK_CTRL (bit 20).
   unsigned level = 0;
   const uint32_t dfsr = rd(gGcc, kRcgS3 + 0x14);
+  gDfsCfg0 = rd(gGcc, kRcgS3 + 0x1c);
+  gRcgCfg = rd(gGcc, kRcgS3 + 4);
   if (dfsr & 1u) {
     level = 8;
     for (unsigned i = 0; i < 8 && level == 8; ++i) {
@@ -1204,13 +1382,27 @@ extern "C" bool gts8_pogo_start(void) {
   gClkLevel = level;
   gts8_pogo_stats[3] = level | ((dfsr & 1u) << 8);
 
-  // Log raw boot GPIO states before touching them (verifies ABL/UEFI default states of VDDO/NRST/CONN/ATTN).
-  IOLog("gts8-pogo: boot pins conn=%x/%x attn=%x/%x vddo=%x/%x nrst=%x/%x swclk=%x/%x\n",
-        rd(gPinConn, 0), rd(gPinConn, 4), rd(gPinAttn, 0), rd(gPinAttn, 4),
-        rd(gPinVddo, 0), rd(gPinVddo, 4), rd(gPinNrst, 0), rd(gPinNrst, 4),
-        rd(gPinSwclk, 0), rd(gPinSwclk, 4));
-  // Pins: GPIO68/69 func 1 (qup18) + pull-up, GPIO71 (attn) input no-pull, GPIO59 (conn) input no-pull;
-  // enable VDDO (GPIO70=HIGH) right away for the internal STM32 bridge MCU (matches DTBO ldo_gpio4 output-high).
+  // Capture raw boot GPIO states & check external pull-up on SDA/SCL (as input, no internal pull) BEFORE muxing to qup18.
+  const uint32_t bConn = rd(gPinConn, 0), bConnIo = rd(gPinConn, 4);
+  const uint32_t bAttn = rd(gPinAttn, 0), bAttnIo = rd(gPinAttn, 4);
+  const uint32_t bVddo = rd(gPinVddo, 0), bVddoIo = rd(gPinVddo, 4);
+  const uint32_t bNrst = rd(gPinNrst, 0), bNrstIo = rd(gPinNrst, 4);
+  const uint32_t bSwc  = rd(gPinSwclk, 0), bSwcIo = rd(gPinSwclk, 4);
+  const uint32_t bSda  = rd(gPinSda, 0), bScl = rd(gPinScl, 0);
+  wr(gPinSda, 0, 0); // GPIO input, no-pull
+  wr(gPinScl, 0, 0);
+  IODelay(20);
+  const unsigned rawSdaNoPull = pinRead(gPinSda) ? 1u : 0u;
+  const unsigned rawSclNoPull = pinRead(gPinScl) ? 1u : 0u;
+
+  snprintf(gBootDiag, sizeof(gBootDiag),
+           "boot c=%x/%x a=%x/%x v=%x/%x n=%x/%x s=%x/%x i2c=%x/%x np=%u/%u dfs=%x/%x",
+           bConn, bConnIo, bAttn, bAttnIo, bVddo, bVddoIo, bNrst, bNrstIo, bSwc, bSwcIo,
+           bSda, bScl, rawSdaNoPull, rawSclNoPull, gDfsCfg0, gRcgCfg);
+  IOLog("gts8-pogo: %s\n", gBootDiag);
+
+  // Pins: GPIO68/69 func 1 (qup18) + pull-up, GPIO71 (attn) input no-pull, GPIO59 (conn) input no-pull,
+  // SWCLK=0, NRST=1, VDDO=1 (matches DTBO[4] default pinctrl).
   wr(gPinSda, 0, (1u << 2) | 3u);
   wr(gPinScl, 0, (1u << 2) | 3u);
   wr(gPinAttn, 0, 0);
@@ -1245,7 +1437,7 @@ extern "C" bool gts8_pogo_start(void) {
     return false;
   }
 
-  seGeniInit100k();
+  seGeniInit(false);
   gts8_pogo_stats[0] = 1u;
   IOLog("gts8-pogo: SE18 I2C ready (cbcr=%08x fw=%08x dfs=%u lvl=%u smmu slot=%u bank=%u reuse=%d conn=%u attn=%u)\n",
         cbS3, fw, dfsr & 1u, gClkLevel, plan.slot, plan.bank, plan.reuse, pinRead(gPinConn) ? 1u : 0u, pinRead(gPinAttn) ? 1u : 0u);
