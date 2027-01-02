@@ -630,6 +630,7 @@ bool gUseBitBang;
 
 char gBootDiag[256];
 char gRailDiag[256];
+char gXrayDiag[256];
 char gScanDiag[320];
 
 void (*gKbdSinkFn)(void *, uint64_t, uint32_t);
@@ -666,12 +667,14 @@ void cacheRange(void *p, size_t len, bool invalidate) {
 uint32_t smmuRd(void *ctx, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(ctx), o); }
 void smmuWr(void *ctx, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t>(ctx), o, v); }
 
-// ---- Open-drain GPIO 68 (SDA) / GPIO 69 (SCL) bit-bang I2C (~100 kHz, clock-stretching safe) ----
-inline void bbSdaHigh() { wr(gPinSda, 0, 3u); }                   // input + pull-up (external 1.8V pull-up pulls high)
+// ---- Open-drain GPIO 68 (SDA) / GPIO 69 (SCL) bit-bang I2C (configurable speed, clock-stretching safe) ----
+unsigned gBbHalfUs = 5; // 5 us -> ~60-80 kHz; 20 us -> ~20 kHz slow probe
+
+inline void bbSdaHigh() { wr(gPinSda, 0, 3u); }                          // input + pull-up (external 1.8V pull-up pulls high)
 inline void bbSdaLow()  { wr(gPinSda, 4, 0u); wr(gPinSda, 0, 1u << 9); } // output LOW
 inline void bbSclHigh() {
   wr(gPinScl, 0, 3u);
-  for (unsigned w = 0; w < 200 && !pinRead(gPinScl); ++w) IODelay(5); // honor STM32 I2C clock stretching!
+  for (unsigned w = 0; w < 400 && !pinRead(gPinScl); ++w) IODelay(5); // honor STM32 I2C clock stretching up to 2 ms
 }
 inline void bbSclLow()  { wr(gPinScl, 4, 0u); wr(gPinScl, 0, 1u << 9); }
 inline void bbMuxToQup() {
@@ -680,51 +683,58 @@ inline void bbMuxToQup() {
   IODelay(20);
 }
 
-void bbEnter() {
+void bbEnter(unsigned halfUs = 5) {
+  gBbHalfUs = halfUs;
   bbSdaHigh();
   bbSclHigh();
-  IODelay(10);
+  IODelay(20);
 }
 
 void bbStart() {
-  bbSdaHigh(); bbSclHigh(); IODelay(5);
-  bbSdaLow();  IODelay(5);
-  bbSclLow();  IODelay(5);
+  const unsigned d = gBbHalfUs;
+  bbSdaHigh(); bbSclHigh(); IODelay(d);
+  bbSdaLow();  IODelay(d);
+  bbSclLow();  IODelay(d);
 }
 
 void bbStop() {
-  bbSdaLow();  IODelay(5);
-  bbSclHigh(); IODelay(5);
-  bbSdaHigh(); IODelay(10);
+  const unsigned d = gBbHalfUs;
+  bbSdaLow();  IODelay(d);
+  bbSclHigh(); IODelay(d);
+  bbSdaHigh(); IODelay(d * 2);
 }
 
 bool bbWriteByte(uint8_t b) {
+  const unsigned d = gBbHalfUs;
+  const unsigned q = d > 2 ? d - 2 : 1;
   for (int i = 7; i >= 0; --i) {
     if (b & (1u << i)) bbSdaHigh(); else bbSdaLow();
-    IODelay(3);
-    bbSclHigh(); IODelay(5);
-    bbSclLow();  IODelay(3);
+    IODelay(q);
+    bbSclHigh(); IODelay(d);
+    bbSclLow();  IODelay(q);
   }
-  bbSdaHigh(); IODelay(3);
-  bbSclHigh(); IODelay(5);
+  bbSdaHigh(); IODelay(q);
+  bbSclHigh(); IODelay(d);
   const bool ack = !pinRead(gPinSda);
-  bbSclLow();  IODelay(3);
+  bbSclLow();  IODelay(q);
   return ack;
 }
 
 uint8_t bbReadByte(bool sendAck) {
+  const unsigned d = gBbHalfUs;
+  const unsigned q = d > 2 ? d - 2 : 1;
   uint8_t v = 0;
   bbSdaHigh();
   for (int i = 7; i >= 0; --i) {
-    IODelay(3);
-    bbSclHigh(); IODelay(5);
+    IODelay(q);
+    bbSclHigh(); IODelay(d);
     if (pinRead(gPinSda)) v |= uint8_t(1u << i);
-    bbSclLow();  IODelay(3);
+    bbSclLow();  IODelay(q);
   }
   if (sendAck) bbSdaLow(); else bbSdaHigh();
-  IODelay(3);
-  bbSclHigh(); IODelay(5);
-  bbSclLow();  IODelay(3);
+  IODelay(q);
+  bbSclHigh(); IODelay(d);
+  bbSclLow();  IODelay(q);
   bbSdaHigh();
   return v;
 }
@@ -749,9 +759,50 @@ bool bbReadMsg(uint8_t addr, uint8_t *rx, unsigned len) {
   return true;
 }
 
+// ---- Read-only STM32G070 ROM bootloader (0x51) inspection helpers (identical to stm32_dev_get_ic_ver) ----
+bool bbSysWaitAck(uint8_t *respOut = nullptr) {
+  uint8_t r = 0;
+  for (unsigned tries = 0; tries < 5; ++tries) {
+    if (bbReadMsg(0x51u, &r, 1)) {
+      if (respOut) *respOut = r;
+      if (r == 0x79u) return true;
+      if (r == 0x1fu) return false; // NACK
+    }
+    IOSleep(2);
+  }
+  if (respOut) *respOut = r;
+  return false;
+}
+
+bool bbSysGetInfo(uint8_t cmdByte, uint8_t *out, unsigned outLen) {
+  const uint8_t cmd[2] = {cmdByte, uint8_t(~cmdByte)};
+  if (!bbWriteMsg(0x51u, cmd, 2)) return false;
+  if (!bbSysWaitAck()) return false;
+  if (!bbReadMsg(0x51u, out, outLen)) return false;
+  (void)bbSysWaitAck();
+  return true;
+}
+
+bool bbSysReadMem(uint32_t addr, uint8_t *dst, uint8_t len) {
+  if (!len || len > 32) return false;
+  const uint8_t cmd[2] = {0x11u, 0xeeu};
+  if (!bbWriteMsg(0x51u, cmd, 2)) return false;
+  if (!bbSysWaitAck()) return false;
+  const uint8_t a[5] = {
+      uint8_t((addr >> 24) & 0xffu), uint8_t((addr >> 16) & 0xffu),
+      uint8_t((addr >> 8) & 0xffu),  uint8_t(addr & 0xffu),
+      uint8_t(((addr >> 24) ^ (addr >> 16) ^ (addr >> 8) ^ addr) & 0xffu),
+  };
+  if (!bbWriteMsg(0x51u, a, 5)) return false;
+  if (!bbSysWaitAck()) return false;
+  const uint8_t n[2] = {uint8_t(len - 1u), uint8_t(~uint8_t(len - 1u))};
+  if (!bbWriteMsg(0x51u, n, 2)) return false;
+  if (!bbSysWaitAck()) return false;
+  return bbReadMsg(0x51u, dst, len);
+}
+
 // ---- PMIC SPMI observer & RPMh active vote ----
 int spmiApidFull(vm_offset_t core, uint8_t sid, uint8_t periph) {
-  // Scan full 0..1023 APID table (core[0x04] is PMIC_ARB_CONFIG, NOT APID count!)
   const uint32_t want = (uint32_t(sid) << 8) | periph;
   for (uint32_t apid = 0; apid < 1024u; ++apid) {
     const uint32_t v = rd(core, 0x2000u + 4u * apid);
@@ -774,22 +825,28 @@ int spmiReadUnlocked(vm_offset_t obs, int apid, uint8_t reg) {
   return int(rd(ch, 0x18) & 0xffu);
 }
 
-bool readRealLdo(vm_offset_t core, vm_offset_t obs, uint8_t sid, unsigned ldoNum, uint32_t *mvOut, bool *foundOut) {
-  const int apid = spmiApidFull(core, sid, uint8_t(0x40u + (ldoNum - 1u)));
-  if (apid < 0) { if (foundOut) *foundOut = false; if (mvOut) *mvOut = 0; return false; }
+struct PmicRailInfo {
+  int apid;
+  int type;
+  int en;
+  uint32_t mv;
+};
+
+PmicRailInfo readPmicLdo(vm_offset_t core, vm_offset_t obs, uint8_t sid, uint8_t periph) {
+  PmicRailInfo info = {-1, -1, -1, 0};
+  const int apid = spmiApidFull(core, sid, periph);
+  info.apid = apid;
+  if (apid < 0) return info;
   const Gts8SpmiGuard guard;
-  const int type = spmiReadUnlocked(obs, apid, 0x04);
-  if (type != 0x04) { if (foundOut) *foundOut = false; if (mvOut) *mvOut = 0; return false; }
-  if (foundOut) *foundOut = true;
-  const int st = spmiReadUnlocked(obs, apid, 0x08);
-  const int en = spmiReadUnlocked(obs, apid, 0x46);
+  info.type = spmiReadUnlocked(obs, apid, 0x04);
+  info.en   = spmiReadUnlocked(obs, apid, 0x46);
   const int lsb = spmiReadUnlocked(obs, apid, 0x40);
   const int msb = spmiReadUnlocked(obs, apid, 0x41);
-  if (mvOut) *mvOut = (lsb >= 0 && msb >= 0) ? (uint32_t(lsb & 0xff) | (uint32_t(msb & 0xff) << 8)) : 0u;
-  return (en >= 0 && (en & 0x80)) || (st >= 0 && (st & 0x80));
+  if (lsb >= 0 && msb >= 0) info.mv = uint32_t(lsb & 0xff) | (uint32_t(msb & 0xff) << 8);
+  return info;
 }
 
-int rpmhVoteRail(const char *rpmhName, uint32_t mv, uint32_t *addrOut) {
+int rpmhVoteRail(const char *rpmhName, uint32_t mv, uint32_t modeVal, uint32_t *addrOut) {
   if (addrOut) *addrOut = 0;
   uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
   const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize);
@@ -818,7 +875,7 @@ int rpmhVoteRail(const char *rpmhName, uint32_t mv, uint32_t *addrOut) {
       } else {
         const Gts8SpmiGuard guard;
         const uint32_t addrs[3] = {res.address + 8u, res.address, res.address + 4u};
-        const uint32_t vals[3] = {7u, mv, 1u}; // HPM mode, mV, enable
+        const uint32_t vals[3]  = {modeVal, mv, 1u}; // mode, mV, enable
         unsigned sentOk = 0;
         for (unsigned c = 0; c < 3; ++c) {
           QcomRpmhWrite writes[16];
@@ -842,33 +899,41 @@ int rpmhVoteRail(const char *rpmhName, uint32_t mv, uint32_t *addrOut) {
 }
 
 void voteStockBootRails() {
-  // Unconditionally vote the two stock SM-X700 DTBO[4] boot-on/always-on 1.8V rails via RPMh:
-  //   fragment@48 -> pm8350c_l8  (ldoc8,  1800 mV, regulator-boot-on)
+  // Unconditionally vote all stock SM-X700 DTBO[4] unclaimed fixed-voltage board rails (exact DTBO min==max voltages):
+  //   fragment@48  -> pm8350c_l8  (ldoc8,  1800 mV, regulator-boot-on)
   //   fragment@160 -> pm8350c_l12 (ldoc12, 1800 mV, regulator-always-on)
-  uint32_t a8 = 0, a12 = 0;
-  const int r8 = rpmhVoteRail("ldoc8", 1800, &a8);
-  const int r12 = rpmhVoteRail("ldoc12", 1800, &a12);
-  IOSleep(20);
+  //   fragment@50  -> pm8350c_l11 (ldoc11, 3000 mV, qcom,init-voltage=3.0V)
+  //   fragment@51  -> pm8350c_l13 (ldoc13, 1800 mV)
+  //   fragment@45  -> pm8350c_l2  (ldoc2,  1800 mV)
+  //   fragment@59  -> pm8450_l4   (ldoh4,  1800 mV)
+  //   base.dts     -> pm8350c_bob (bobc1,  3296 mV, qcom,send-defaults, mode 2 = AUTO)
+  const int r8   = rpmhVoteRail("ldoc8",  1800, 7u, nullptr);
+  const int r12  = rpmhVoteRail("ldoc12", 1800, 7u, nullptr);
+  const int r11  = rpmhVoteRail("ldoc11", 3000, 7u, nullptr);
+  const int r13  = rpmhVoteRail("ldoc13", 1800, 7u, nullptr);
+  const int r2   = rpmhVoteRail("ldoc2",  1800, 7u, nullptr);
+  const int rh4  = rpmhVoteRail("ldoh4",  1800, 7u, nullptr);
+  const int rbob = rpmhVoteRail("bobc1",  3296, 2u, nullptr);
+  IOSleep(25);
 
-  uint32_t maskB = 0, maskC = 0, mvC8 = 0, mvC11 = 0, mvC12 = 0, mvC13 = 0;
+  PmicRailInfo c8 = {-1,-1,-1,0}, c11 = {-1,-1,-1,0}, c12 = {-1,-1,-1,0}, c13 = {-1,-1,-1,0}, c1 = {-1,-1,-1,0};
   const vm_offset_t core = ml_io_map(kSpmiCore, 0x3000);
-  const vm_offset_t obs = ml_io_map(kSpmiObs, 0x8000);
+  const vm_offset_t obs  = ml_io_map(kSpmiObs, 0x8000);
   if (core && obs && rd(core, 0) >= 0x70000000u) {
-    for (unsigned n = 1; n <= 12; ++n) {
-      if (readRealLdo(core, obs, 1, n, nullptr, nullptr)) maskB |= (1u << n);
-    }
-    for (unsigned n = 1; n <= 13; ++n) {
-      uint32_t mv = 0;
-      if (readRealLdo(core, obs, 2, n, &mv, nullptr)) maskC |= (1u << n);
-      if (n == 8) mvC8 = mv;
-      else if (n == 11) mvC11 = mv;
-      else if (n == 12) mvC12 = mv;
-      else if (n == 13) mvC13 = mv;
-    }
+    c1  = readPmicLdo(core, obs, 2, 0x40);
+    c8  = readPmicLdo(core, obs, 2, 0x47);
+    c11 = readPmicLdo(core, obs, 2, 0x4a);
+    c12 = readPmicLdo(core, obs, 2, 0x4b);
+    c13 = readPmicLdo(core, obs, 2, 0x4c);
   }
   snprintf(gRailDiag, sizeof(gRailDiag),
-           "ldoc8=%d@%x ldoc12=%d@%x B=%04x C=%04x mv=%u/%u/%u/%u",
-           r8, a8, r12, a12, maskB, maskC, mvC8, mvC11, mvC12, mvC13);
+           "v(8/12/11/13/2/h4/bob)=%d/%d/%d/%d/%d/%d/%d c1=%d:%x:%x:%u c8=%d:%x:%x:%u c11=%d:%x:%x:%u c12=%d:%x:%x:%u c13=%d:%x:%x:%u",
+           r8, r12, r11, r13, r2, rh4, rbob,
+           c1.apid, c1.type & 0xff, c1.en & 0xff, c1.mv,
+           c8.apid, c8.type & 0xff, c8.en & 0xff, c8.mv,
+           c11.apid, c11.type & 0xff, c11.en & 0xff, c11.mv,
+           c12.apid, c12.type & 0xff, c12.en & 0xff, c12.mv,
+           c13.apid, c13.type & 0xff, c13.en & 0xff, c13.mv);
   IOLog("gts8-pogo: rails %s\n", gRailDiag);
 }
 
@@ -1034,16 +1099,116 @@ int pogoRegRead(uint8_t epId, uint8_t reg, uint8_t *out, uint16_t maxLen) {
   return int(copy);
 }
 
-void runSe18AndBitBangDiag() {
-  uint8_t dummy = 0;
-  uint32_t st2aW = 0, st2aR = 0, st51W = 0, st400 = 0;
-  const uint8_t syncByte = 0x79;
-  const uint8_t hdr2a[3] = {0x04, 0x00, 0x01};
+static inline uint32_t le32(const uint8_t *b) {
+  return uint32_t(b[0]) | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24);
+}
 
-  // [1] SE18 hardware scan (0x08..0x77)
-  i2cWriteAddrOnce(0x2a, hdr2a, 3, &st2aW);
+void runAndroidProbeXrayAndDualScan() {
+  // Exact Android stm32_dev_probe() sequence (verified from stock SM-X700 stm32_pogo.ko):
+  //   1) VDDO = 0 first; record GPIO59 (conn) while NRST=0 vs NRST=1.
+  //   2) Enter 0x51 ROM sysboot -> test SE18 on 0x51 (se51) AND BB read-only GET_ID/GET_VER/OPT/VEC/ICV.
+  //   3) stm32_sysboot_disconnect(): SWCLK=0, NRST=0 -> 3ms -> NRST=1 -> 150ms (still with VDDO=0!).
+  //   4) stm32_keyboard_start(): rising edge VDDO 0 -> 1, watch ATTN for 300ms.
+  //   5) Post-reset + post-rails + post-VDDO-edge SE18 scan + BB scan (fast + slow + multi-wake 0x2a retries).
+  pinOut(gPinVddo, false);
+  pinOut(gPinSwclk, false);
+  pinOut(gPinNrst, false);
+  IOSleep(10);
+  const unsigned cRstV0 = pinRead(gPinConn) ? 1u : 0u;
+  const unsigned aRstV0 = pinRead(gPinAttn) ? 1u : 0u;
+
+  // Enter 0x51 sysboot (exact stm32_sysboot_connect timings: NRST=0, SWCLK=1 -> 3ms -> NRST=1 -> 55ms -> SWCLK=0)
+  pinOut(gPinNrst, false);
+  pinOut(gPinSwclk, true);
+  IOSleep(4);
+  pinOut(gPinNrst, true);
+  IOSleep(55);
+  pinOut(gPinSwclk, false);
+
+  // [A] Test SE18 directly on 0x51 right now (proves whether SE18 hardware I2C itself works!)
+  bbMuxToQup();
+  seGeniInit(false);
+  uint32_t stSe51 = 0;
+  const uint8_t syncFF = 0xffu;
+  const bool se51Ok = i2cWriteAddrOnce(0x51u, &syncFF, 1, &stSe51);
+
+  // Re-enter 0x51 cleanly (just like stm32_sysboot_connect STEP3!) for BB read-only X-ray
+  pinOut(gPinNrst, false);
+  pinOut(gPinSwclk, true);
+  IOSleep(4);
+  pinOut(gPinNrst, true);
+  IOSleep(55);
+  pinOut(gPinSwclk, false);
+
+  bbEnter(5);
+  const bool bb51Sync = bbWriteMsg(0x51u, &syncFF, 1);
+  // Second clean entry into 0x51 per fw.c STEP3 (after SYNC frame, reset again into sysboot I2C mode)
+  pinOut(gPinNrst, false);
+  pinOut(gPinSwclk, true);
+  IOSleep(4);
+  pinOut(gPinNrst, true);
+  IOSleep(55);
+  pinOut(gPinSwclk, false);
+
+  uint8_t idBuf[3] = {}, verByte = 0, optBuf[4] = {}, vecBuf[8] = {}, icvBuf[4] = {};
+  const bool okId  = bbSysGetInfo(0x02u, idBuf, 3);
+  const bool okVer = bbSysGetInfo(0x01u, &verByte, 1);
+  const bool okOpt = bbSysReadMem(0x1fff7800u, optBuf, 4);
+  const bool okVec = bbSysReadMem(0x08000000u, vecBuf, 8);
+  const bool okIcv = bbSysReadMem(0x08000200u, icvBuf, 4);
+  const uint16_t pid = uint16_t(idBuf[1] << 8) | idBuf[2];
+
+  // [B] Exact Android stm32_sysboot_disconnect() (with VDDO still 0)
+  pinOut(gPinSwclk, false);
+  IOSleep(2);
+  pinOut(gPinNrst, false);
+  IOSleep(3);
+  pinOut(gPinNrst, true);
+  IOSleep(160);
+  const unsigned cAppV0 = pinRead(gPinConn) ? 1u : 0u;
+  const unsigned aAppV0 = pinRead(gPinAttn) ? 1u : 0u;
+
+  // [C] Exact Android stm32_keyboard_start(): VDDO rising edge 0 -> 1, watch ATTN for 300ms
+  pinOut(gPinVddo, true);
+  unsigned attnLowMs = 999;
+  for (unsigned w = 0; w < 150; ++w) {
+    if (!pinRead(gPinAttn)) { attnLowMs = w * 2u; break; }
+    IOSleep(2);
+  }
+  const unsigned cAppV1 = pinRead(gPinConn) ? 1u : 0u;
+  const unsigned aAppV1 = pinRead(gPinAttn) ? 1u : 0u;
+
+  // Also check conn when NRST=0 with VDDO=1? Don't disturb APP right now; we already have cRstV0/cAppV0/cAppV1!
+  snprintf(gXrayDiag, sizeof(gXrayDiag),
+           "se51=%u(%08x) bb51=%u id=%u:%04x ver=%u:%02x opt=%u:%08x vec=%u:%08x/%08x icv=%u:%08x c(r0/a0/a1)=%u/%u/%u a(r0/a0/a1/lo)=%u/%u/%u/%u",
+           se51Ok ? 1u : 0u, stSe51, bb51Sync ? 1u : 0u,
+           okId ? 1u : 0u, pid, okVer ? 1u : 0u, verByte,
+           okOpt ? 1u : 0u, le32(optBuf),
+           okVec ? 1u : 0u, le32(vecBuf), le32(vecBuf + 4),
+           okIcv ? 1u : 0u, le32(icvBuf),
+           cRstV0, cAppV0, cAppV1, aRstV0, aAppV0, aAppV1, attnLowMs);
+  IOLog("gts8-pogo: xray %s\n", gXrayDiag);
+
+  // [D] POST-RESET + POST-RAILS + POST-VDDO-EDGE SE18 hardware scan (0x08..0x77 + multi-wake 0x2a)
+  bbMuxToQup();
+  seGeniInit(false);
+  uint32_t st2aW = 0, st2aR = 0, st400 = 0;
+  uint8_t dummy = 0;
+  const uint8_t pollHdr[3] = {0x03, 0x00, 0x01};
+  bool se2a = false;
+  for (unsigned k = 0; k < 5 && !se2a; ++k) {
+    if (i2cWriteAddrOnce(0x2a, pollHdr, 3, &st2aW)) { se2a = true; break; }
+    IOSleep(3);
+  }
+  if (se2a) {
+    uint8_t rx3[3] = {};
+    IODelay(300);
+    i2cReadAddrOnce(0x2a, rx3, 3, nullptr);
+    snprintf(gScanDiag, sizeof(gScanDiag), "SE(1)=[2a] se2a=1 2aW=%08x rx=%02x%02x%02x -> SE18_OK!", st2aW, rx3[0], rx3[1], rx3[2]);
+    IOLog("gts8-pogo: bus %s\n", gScanDiag);
+    return;
+  }
   i2cReadAddrOnce(0x2a, &dummy, 1, &st2aR);
-  i2cWriteAddrOnce(0x51, &syncByte, 1, &st51W);
   char seHits[48] = "none";
   unsigned sePos = 0, seCnt = 0;
   for (uint8_t addr = 0x08; addr <= 0x77; ++addr) {
@@ -1056,14 +1221,21 @@ void runSe18AndBitBangDiag() {
     }
   }
   seGeniInit(true);
-  i2cWriteAddrOnce(0x2a, hdr2a, 3, &st400);
+  i2cWriteAddrOnce(0x2a, pollHdr, 3, &st400);
   seGeniInit(false);
 
-  // [2] Open-drain GPIO 68/69 bit-bang scan (ground truth bypassing SE18 GENI/SMMU/DMA!)
-  bbEnter();
+  // [E] POST-RESET + POST-RAILS + POST-VDDO-EDGE open-drain GPIO 68/69 bit-bang scan (fast ~70kHz + slow ~20kHz + multi-wake 0x2a!)
+  bbEnter(5);
   char bbHits[48] = "none";
   unsigned bbPos = 0, bbCnt = 0;
   bool bb2a = false;
+  for (unsigned k = 0; k < 5 && !bb2a; ++k) {
+    bbStart();
+    const bool ackW = bbWriteByte(uint8_t((0x2au << 1) | 0u));
+    bbStop();
+    if (ackW) { bb2a = true; break; }
+    IOSleep(3);
+  }
   for (uint8_t addr = 0x08; addr <= 0x77; ++addr) {
     bbStart();
     const bool ack = bbWriteByte(uint8_t((addr << 1) | 0u));
@@ -1075,39 +1247,37 @@ void runSe18AndBitBangDiag() {
       ++bbCnt;
     }
   }
+  // Also try slow 20kHz BB read & write on 0x2a in case clock-stretch/wake needs slow SCL
+  bool bbSlow2a = false;
+  if (!bb2a) {
+    bbEnter(20);
+    for (unsigned k = 0; k < 3 && !bbSlow2a; ++k) {
+      bbStart();
+      const bool aw = bbWriteByte(uint8_t((0x2au << 1) | 0u));
+      bbStop();
+      IODelay(200);
+      bbStart();
+      const bool ar = bbWriteByte(uint8_t((0x2au << 1) | 1u));
+      bbStop();
+      if (aw || ar) { bbSlow2a = true; bb2a = true; break; }
+      IOSleep(5);
+    }
+    if (!bbSlow2a) bbEnter(5);
+  }
 
-  // If bit-bang on GPIO 68/69 ACKed 0x2a while SE18 failed, switch immediately to bit-bang mode!
-  if (bb2a) {
+  if (!se2a && bb2a) {
     gUseBitBang = true;
     snprintf(gScanDiag, sizeof(gScanDiag),
-             "SE(%u)=[%s] BB(%u)=[%s] 2aW=%08x -> AUTO_BITBANG!",
-             seCnt, seHits, bbCnt, bbHits, st2aW);
+             "SE(%u)=[%s] BB(%u)=[%s] slow=%u 2aW=%08x -> AUTO_BITBANG!",
+             seCnt, seHits, bbCnt, bbHits, bbSlow2a ? 1u : 0u, st2aW);
     IOLog("gts8-pogo: bus %s\n", gScanDiag);
     return;
   }
 
-  // [3] 1-time STM32 ROM sysboot liveness test (NRST=0, SWCLK=1 -> NRST=1 -> probe 0x51 via BB -> clean restore to APP)
-  pinOut(gPinVddo, true);
-  pinOut(gPinNrst, false);
-  pinOut(gPinSwclk, true);
-  IOSleep(5);
-  pinOut(gPinNrst, true);
-  IOSleep(60);
-  pinOut(gPinSwclk, false);
-  bbStart();
-  const bool sys51 = bbWriteByte(uint8_t((0x51u << 1) | 0u));
-  bbStop();
-  // Cleanly return STM32 to normal APP mode (SWCLK=0, NRST pulse)
-  pinOut(gPinSwclk, false);
-  pinOut(gPinNrst, false);
-  IOSleep(5);
-  pinOut(gPinNrst, true);
-  IOSleep(100);
   bbMuxToQup();
-
   snprintf(gScanDiag, sizeof(gScanDiag),
-           "SE(%u)=[%s] BB(%u)=[%s] sys51=%u 2aW=%08x 2aR=%08x 51W=%08x 400k=%08x out=%u/%u/%u",
-           seCnt, seHits, bbCnt, bbHits, sys51 ? 1u : 0u, st2aW, st2aR, st51W, st400,
+           "SE(%u)=[%s] BB(%u)=[%s] se2a=%u bb2a=%u 2aW=%08x 2aR=%08x 400k=%08x out=%u/%u/%u",
+           seCnt, seHits, bbCnt, bbHits, se2a ? 1u : 0u, bb2a ? 1u : 0u, st2aW, st2aR, st400,
            pinRead(gPinVddo) ? 1u : 0u, pinRead(gPinNrst) ? 1u : 0u, pinRead(gPinSwclk) ? 1u : 0u);
   IOLog("gts8-pogo: bus %s\n", gScanDiag);
 }
@@ -1358,7 +1528,7 @@ void pogoThread(void *, wait_result_t) {
       // Guaranteed 1-time SE18 + GPIO bit-bang scan + sysboot 0x51 liveness check (never skipped by snap-on bounce!)
       if (!scannedOnce) {
         scannedOnce = true;
-        runSe18AndBitBangDiag();
+        runAndroidProbeXrayAndDualScan();
         if (runHandshake(false)) {
           handshaked = true;
           hsRetries = 0;
@@ -1393,8 +1563,9 @@ void pogoThread(void *, wait_result_t) {
       }
       if (!handshaked && (!lastSummaryMs || now - lastSummaryMs >= 20000ull)) {
         lastSummaryMs = now;
-        IOLog("gts8-pogo: diag [%s] | [%s] | [%s] | live conn=%u attn=%u ovp=%u/%u bb=%u fails=%u last=%08x\n",
-              gBootDiag, gRailDiag, gScanDiag[0] ? gScanDiag : "no-scan",
+        IOLog("gts8-pogo: diag1 [%s] | [%s]\n", gBootDiag, gRailDiag);
+        IOLog("gts8-pogo: diag2 [%s] | [%s] | live conn=%u attn=%u ovp=%u/%u bb=%u fails=%u last=%08x\n",
+              gXrayDiag[0] ? gXrayDiag : "no-xray", gScanDiag[0] ? gScanDiag : "no-scan",
               pinRead(gPinConn) ? 1u : 0u, pinRead(gPinAttn) ? 1u : 0u,
               gPinOvpPwr ? (pinRead(gPinOvpPwr) ? 1u : 0u) : 9u,
               gPinOvpSig ? (pinRead(gPinOvpSig) ? 1u : 0u) : 9u,
